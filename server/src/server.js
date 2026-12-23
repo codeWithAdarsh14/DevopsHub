@@ -1,14 +1,21 @@
 const app = require('./app');
 const env = require('./config/env');
+const { prisma } = require('./config/prisma');
 
 const server = app.listen(env.port, () => {
   console.log(`DevOpsHub server listening on port ${env.port} (${env.nodeEnv})`);
 });
 
-function shutdown(signal) {
+async function shutdown(signal) {
   console.log(`Received ${signal}. Shutting down gracefully...`);
-  server.close(() => {
-    process.exit(0);
+  server.close(async () => {
+    try {
+      await prisma.$disconnect();
+    } catch (error) {
+      console.error('Error disconnecting Prisma client:', error);
+    } finally {
+      process.exit(0);
+    }
   });
 }
 

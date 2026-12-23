@@ -6,3 +6,132 @@ datasource db {
   provider = "postgresql"
   url      = env("DATABASE_URL")
 }
+
+enum ExecutionProvider {
+  GITHUB_ACTIONS
+  DEVOPSHUB_ENGINE
+}
+
+enum ExecutionStatus {
+  QUEUED
+  IN_PROGRESS
+  SUCCESS
+  FAILURE
+  CANCELLED
+}
+
+enum DeploymentStatus {
+  PENDING
+  IN_PROGRESS
+  SUCCESS
+  FAILURE
+  ROLLED_BACK
+}
+
+model User {
+  id             String               @id @default(uuid()) @db.Uuid
+  email          String               @unique
+  name           String?
+  githubUserId   BigInt?              @unique
+  githubUsername String?
+  avatarUrl      String?
+  createdAt      DateTime             @default(now())
+  updatedAt      DateTime             @updatedAt
+
+  installations GitHubInstallation[]
+  projects      Project[]
+}
+
+model GitHubInstallation {
+  id             String    @id @default(uuid()) @db.Uuid
+  userId         String    @db.Uuid
+  installationId BigInt    @unique
+  accountLogin   String
+  accountType    String
+  createdAt      DateTime  @default(now())
+  updatedAt      DateTime  @updatedAt
+
+  user     User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  projects Project[]
+
+  @@index([userId])
+}
+
+model Project {
+  id             String              @id @default(uuid()) @db.Uuid
+  userId         String              @db.Uuid
+  installationId String?             @db.Uuid
+  name           String
+  githubRepoId   BigInt              @unique
+  repoFullName   String
+  defaultBranch  String              @default("main")
+  createdAt      DateTime            @default(now())
+  updatedAt      DateTime            @updatedAt
+
+  user         User                @relation(fields: [userId], references: [id], onDelete: Cascade)
+  installation GitHubInstallation? @relation(fields: [installationId], references: [id], onDelete: SetNull)
+  pipelines    Pipeline[]
+  deployments  Deployment[]
+
+  @@index([userId])
+  @@index([installationId])
+}
+
+model Pipeline {
+  id               String            @id @default(uuid()) @db.Uuid
+  projectId        String            @db.Uuid
+  name             String
+  provider         ExecutionProvider @default(GITHUB_ACTIONS)
+  githubWorkflowId BigInt?           @unique
+  workflowPath     String?
+  isActive         Boolean           @default(true)
+  createdAt        DateTime          @default(now())
+  updatedAt        DateTime          @updatedAt
+
+  project    Project             @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  executions PipelineExecution[]
+
+  @@index([projectId])
+}
+
+model PipelineExecution {
+  id           String            @id @default(uuid()) @db.Uuid
+  pipelineId   String            @db.Uuid
+  provider     ExecutionProvider @default(GITHUB_ACTIONS)
+  githubRunId  BigInt?           @unique
+  status       ExecutionStatus   @default(QUEUED)
+  branch       String?
+  commitSha    String?
+  triggerEvent String?
+  startedAt    DateTime?
+  completedAt  DateTime?
+  createdAt    DateTime          @default(now())
+  updatedAt    DateTime          @updatedAt
+
+  pipeline    Pipeline     @relation(fields: [pipelineId], references: [id], onDelete: Cascade)
+  deployments Deployment[]
+
+  @@index([pipelineId])
+  @@index([status])
+  @@index([createdAt])
+}
+
+model Deployment {
+  id          String           @id @default(uuid()) @db.Uuid
+  projectId   String           @db.Uuid
+  executionId String?          @db.Uuid
+  environment String
+  status      DeploymentStatus @default(PENDING)
+  commitSha   String?
+  version     String?
+  deployedAt  DateTime?
+  createdAt   DateTime         @default(now())
+  updatedAt   DateTime         @updatedAt
+
+  project   Project            @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  execution PipelineExecution? @relation(fields: [executionId], references: [id], onDelete: SetNull)
+
+  @@index([projectId])
+  @@index([executionId])
+  @@index([projectId, environment])
+}
