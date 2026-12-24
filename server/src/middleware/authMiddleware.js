@@ -6,6 +6,7 @@ const SAFE_USER_SELECT = {
   id: true,
   email: true,
   name: true,
+  role: true,
   githubUserId: true,
   githubUsername: true,
   avatarUrl: true,
