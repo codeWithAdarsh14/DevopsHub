@@ -6,15 +6,31 @@ const server = app.listen(env.port, () => {
   console.log(`DevOpsHub server listening on port ${env.port} (${env.nodeEnv})`);
 });
 
+let isShuttingDown = false;
+
 async function shutdown(signal) {
+  if (isShuttingDown) {
+    return;
+  }
+  isShuttingDown = true;
+
   console.log(`Received ${signal}. Shutting down gracefully...`);
-  server.close(async () => {
+
+  server.close(async (closeError) => {
+    let exitCode = 0;
+
+    if (closeError) {
+      console.error('Error closing HTTP server:', closeError);
+      exitCode = 1;
+    }
+
     try {
       await prisma.$disconnect();
-    } catch (error) {
-      console.error('Error disconnecting Prisma client:', error);
+    } catch (disconnectError) {
+      console.error('Error disconnecting Prisma client:', disconnectError);
+      exitCode = 1;
     } finally {
-      process.exit(0);
+      process.exitCode = exitCode;
     }
   });
 }

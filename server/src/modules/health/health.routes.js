@@ -4,5 +4,6 @@ const healthController = require('./health.controller');
 const router = express.Router();
 
 router.get('/', healthController.checkHealth);
+router.get('/ready', healthController.checkReadiness);
 
 module.exports = router;
