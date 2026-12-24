@@ -32,6 +32,7 @@ model User {
   id             String               @id @default(uuid()) @db.Uuid
   email          String               @unique
   name           String?
+  passwordHash   String?
   githubUserId   BigInt?              @unique
   githubUsername String?
   avatarUrl      String?
@@ -40,6 +41,21 @@ model User {
 
   installations GitHubInstallation[]
   projects      Project[]
+  refreshTokens RefreshToken[]
+}
+
+model RefreshToken {
+  id        String    @id @default(uuid()) @db.Uuid
+  userId    String    @db.Uuid
+  tokenHash String    @unique
+  expiresAt DateTime
+  revokedAt DateTime?
+  createdAt DateTime  @default(now())
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+  @@index([expiresAt])
 }
 
 model GitHubInstallation {
