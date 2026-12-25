@@ -5,6 +5,9 @@ const {
   canAssignRole,
   canModifyMember,
 } = require('./project.permissions');
+const {
+  findVerifiedRepositoryInInstallation,
+} = require('../github/github.service');
 
 const PROJECT_MEMBER_USER_SELECT = {
   id: true,
@@ -70,10 +73,17 @@ async function createProject(ownerUserId, data) {
     if (data.installationId) {
       const installation = await tx.gitHubInstallation.findUnique({
         where: { id: data.installationId },
-        select: { id: true, userId: true },
+        select: { id: true, userId: true, removedAt: true, suspendedAt: true },
       });
-      if (!installation || installation.userId !== ownerUserId) {
+      if (
+        !installation ||
+        installation.userId !== ownerUserId ||
+        installation.removedAt !== null
+      ) {
         throw new AppError('GitHub installation not found.', 404);
+      }
+      if (installation.suspendedAt !== null) {
+        throw new AppError('GitHub installation is suspended.', 409);
       }
     }
 
@@ -363,6 +373,94 @@ async function transferOwnership(projectId, currentOwnerUserId, newOwnerUserId) 
   });
 }
 
+async function linkProjectRepository(
+  projectId,
+  actorUserId,
+  { installationId, repositoryId },
+  { fetchImpl = globalThis.fetch } = {}
+) {
+  const { installation, repository } =
+    await findVerifiedRepositoryInInstallation(
+      actorUserId,
+      installationId,
+      repositoryId,
+      { fetchImpl }
+    );
+
+  try {
+    return await prisma.$transaction(async (tx) => {
+      await lockProjectRow(tx, projectId);
+
+      return tx.project.update({
+        where: { id: projectId },
+        data: {
+          installationId: installation.id,
+          githubRepoId: BigInt(repository.id),
+          repoFullName: repository.full_name,
+          defaultBranch: repository.default_branch,
+          isPrivate: repository.private,
+          htmlUrl: repository.html_url,
+          syncedAt: new Date(),
+        },
+        select: {
+          id: true,
+          userId: true,
+          installationId: true,
+          name: true,
+          githubRepoId: true,
+          repoFullName: true,
+          defaultBranch: true,
+          isPrivate: true,
+          htmlUrl: true,
+          syncedAt: true,
+          createdAt: true,
+          updatedAt: true,
+        },
+      });
+    });
+  } catch (error) {
+    if (error?.code === 'P2002') {
+      throw new AppError(
+        'This GitHub repository is already linked to another project.',
+        409
+      );
+    }
+    throw error;
+  }
+}
+
+async function unlinkProjectRepository(projectId) {
+  return prisma.$transaction(async (tx) => {
+    await lockProjectRow(tx, projectId);
+
+    return tx.project.update({
+      where: { id: projectId },
+      data: {
+        installationId: null,
+        githubRepoId: null,
+        repoFullName: null,
+        isPrivate: null,
+        htmlUrl: null,
+        syncedAt: null,
+      },
+      select: {
+        id: true,
+        userId: true,
+        installationId: true,
+        name: true,
+        githubRepoId: true,
+        repoFullName: true,
+        defaultBranch: true,
+        isPrivate: true,
+        htmlUrl: true,
+        syncedAt: true,
+        createdAt: true,
+        updatedAt: true,
+      },
+    });
+  });
+}
+
 module.exports = {
   listProjectsForUser,
   createProject,
@@ -374,4 +472,6 @@ module.exports = {
   updateMemberRole,
   removeMember,
   transferOwnership,
+  linkProjectRepository,
+  unlinkProjectRepository,
 };

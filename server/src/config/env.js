@@ -1,4 +1,5 @@
 const path = require('path');
+const crypto = require('crypto');
 const dotenv = require('dotenv');
 
 dotenv.config({
@@ -6,6 +7,14 @@ dotenv.config({
 });
 
 const MIN_JWT_SECRET_LENGTH = 32;
+const POSITIVE_INT_REGEX = /^\d+$/;
+
+function normalizePrivateKey(rawKey) {
+  if (!rawKey || typeof rawKey !== 'string') {
+    return '';
+  }
+  return rawKey.trim().replace(/\\n/g, '\n');
+}
 
 function normalizeOrigin(rawOrigin) {
   const trimmed = String(rawOrigin || '').trim().replace(/\/+$/, '');
@@ -35,6 +44,10 @@ const env = {
   jwtAudience: process.env.JWT_AUDIENCE || 'devopshub-client',
   refreshTokenExpiresDays: Number(process.env.REFRESH_TOKEN_EXPIRES_DAYS) || 7,
   bcryptSaltRounds: Number(process.env.BCRYPT_SALT_ROUNDS) || 12,
+  githubAppId: (process.env.GITHUB_APP_ID || '').trim(),
+  githubAppSlug: (process.env.GITHUB_APP_SLUG || '').trim(),
+  githubAppPrivateKey: normalizePrivateKey(process.env.GITHUB_APP_PRIVATE_KEY),
+  githubWebhookSecret: (process.env.GITHUB_WEBHOOK_SECRET || '').trim(),
   validateDatabaseUrl() {
     if (!this.databaseUrl) {
       throw new Error(
@@ -64,7 +77,43 @@ const env = {
       throw new Error('REFRESH_TOKEN_EXPIRES_DAYS must be a positive number.');
     }
   },
+  validateGitHubConfig() {
+    if (!this.githubAppId) {
+      throw new Error(
+        'GITHUB_APP_ID environment variable is required for GitHub App integration.'
+      );
+    }
+    if (!POSITIVE_INT_REGEX.test(this.githubAppId) || BigInt(this.githubAppId) <= 0n) {
+      throw new Error('GITHUB_APP_ID must be a positive integer.');
+    }
+    if (!this.githubAppSlug) {
+      throw new Error(
+        'GITHUB_APP_SLUG environment variable is required for GitHub App integration.'
+      );
+    }
+    if (!this.githubAppPrivateKey) {
+      throw new Error(
+        'GITHUB_APP_PRIVATE_KEY environment variable is required for GitHub App integration.'
+      );
+    }
+    try {
+      const keyObject = crypto.createPrivateKey(this.githubAppPrivateKey);
+      if (keyObject.type !== 'private' || keyObject.asymmetricKeyType !== 'rsa') {
+        throw new Error('Unsupported key type.');
+      }
+    } catch {
+      throw new Error(
+        'GITHUB_APP_PRIVATE_KEY must be a valid PEM-encoded RSA private key.'
+      );
+    }
+    if (!this.githubWebhookSecret) {
+      throw new Error(
+        'GITHUB_WEBHOOK_SECRET environment variable is required for GitHub App integration.'
+      );
+    }
+  },
 };
 
 module.exports = env;
 module.exports.normalizeOrigin = normalizeOrigin;
+module.exports.normalizePrivateKey = normalizePrivateKey;

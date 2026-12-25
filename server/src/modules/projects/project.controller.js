@@ -146,6 +146,36 @@ async function transferOwnership(req, res, next) {
   }
 }
 
+async function linkRepository(req, res, next) {
+  try {
+    const project = await projectService.linkProjectRepository(
+      req.params.projectId,
+      req.user.id,
+      req.body
+    );
+    return sendSuccess(res, {
+      message: 'GitHub repository linked successfully',
+      data: { project },
+    });
+  } catch (error) {
+    return next(error);
+  }
+}
+
+async function unlinkRepository(req, res, next) {
+  try {
+    const project = await projectService.unlinkProjectRepository(
+      req.params.projectId
+    );
+    return sendSuccess(res, {
+      message: 'GitHub repository unlinked successfully',
+      data: { project },
+    });
+  } catch (error) {
+    return next(error);
+  }
+}
+
 module.exports = {
   listProjects,
   createProject,
@@ -157,4 +187,6 @@ module.exports = {
   updateMemberRole,
   removeMember,
   transferOwnership,
+  linkRepository,
+  unlinkRepository,
 };

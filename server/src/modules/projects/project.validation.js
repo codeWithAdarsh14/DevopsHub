@@ -1,5 +1,6 @@
 const { isValidUuid } = require('../../utils/validators');
 const { ROLE_RANK } = require('./project.permissions');
+const { parsePositiveIntString } = require('../github/github.validation');
 
 const VALID_PROJECT_ROLES = Object.keys(ROLE_RANK);
 
@@ -187,6 +188,33 @@ function validateTransferOwnershipBody(body) {
   };
 }
 
+function validateLinkRepositoryBody(body) {
+  const errors = [];
+
+  if (!body || typeof body !== 'object') {
+    return ['Request body is required.'];
+  }
+
+  const installationId = parsePositiveIntString(body.installationId);
+  if (!installationId) {
+    errors.push('installationId must be a positive integer.');
+  }
+
+  const repositoryId = parsePositiveIntString(body.repositoryId);
+  if (!repositoryId) {
+    errors.push('repositoryId must be a positive integer.');
+  }
+
+  if (errors.length > 0) {
+    return { errors };
+  }
+
+  return {
+    errors: null,
+    value: { installationId, repositoryId },
+  };
+}
+
 module.exports = {
   validateProjectIdParam,
   validateMemberParams,
@@ -195,4 +223,5 @@ module.exports = {
   validateAddMemberBody,
   validateUpdateMemberRoleBody,
   validateTransferOwnershipBody,
+  validateLinkRepositoryBody,
 };

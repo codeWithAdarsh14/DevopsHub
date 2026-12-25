@@ -3,7 +3,8 @@ const cors = require('cors');
 const cookieParser = require('cookie-parser');
 const env = require('./config/env');
 const apiRoutes = require('./routes');
-const { generalApiLimiter } = require('./middleware/rateLimiter');
+const { generalApiLimiter, webhookLimiter } = require('./middleware/rateLimiter');
+const webhookController = require('./modules/github/webhook.controller');
 const notFoundHandler = require('./middleware/notFoundHandler');
 const errorHandler = require('./middleware/errorHandler');
 
@@ -25,6 +26,16 @@ app.use(
   })
 );
 app.use(cookieParser());
+
+// GitHub webhooks require the exact raw body for HMAC-SHA256 verification and
+// use a dedicated rate limiter separate from generalApiLimiter.
+app.post(
+  '/api/github/webhooks',
+  webhookLimiter,
+  express.raw({ type: 'application/json', limit: '2mb' }),
+  webhookController.handleWebhook
+);
+
 app.use(express.json());
 
 app.use('/api', generalApiLimiter, apiRoutes);

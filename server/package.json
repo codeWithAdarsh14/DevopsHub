@@ -8,6 +8,11 @@
     "start": "node src/server.js",
     "dev": "nodemon src/server.js",
     "test:authz": "node scripts/test-project-authorization.js",
+    "test:github": "node scripts/test-github-config.js",
+    "test:github:install": "node scripts/test-github-install.js",
+    "test:github:repos": "node scripts/test-github-repos.js",
+    "test:github:webhooks": "node scripts/test-github-webhooks.js",
+    "test:github:e2e": "node scripts/test-github-e2e.js",
     "prisma:generate": "prisma generate",
     "prisma:migrate": "prisma migrate dev",
     "prisma:validate": "prisma validate"

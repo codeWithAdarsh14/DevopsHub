@@ -57,10 +57,16 @@ const refreshLimiter = createRateLimiter({
   message: 'Too many token refresh requests. Please try again later.',
 });
 
+const webhookLimiter = createRateLimiter({
+  max: 120,
+  message: 'Too many webhook requests. Please try again later.',
+});
+
 module.exports = {
   RATE_LIMIT_WINDOW_MS,
   generalApiLimiter,
   registerLimiter,
   loginLimiter,
   refreshLimiter,
+  webhookLimiter,
 };

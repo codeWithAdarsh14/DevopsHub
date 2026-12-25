@@ -11,6 +11,7 @@ const {
   validateAddMemberBody,
   validateUpdateMemberRoleBody,
   validateTransferOwnershipBody,
+  validateLinkRepositoryBody,
 } = require('./project.validation');
 const projectController = require('./project.controller');
 
@@ -93,6 +94,23 @@ router.post(
   }),
   requireProjectRole(PROJECT_ROLES.OWNER),
   projectController.transferOwnership
+);
+
+router.put(
+  '/:projectId/repository',
+  validateRequest({
+    params: validateProjectIdParam,
+    body: validateLinkRepositoryBody,
+  }),
+  requireProjectRole(PROJECT_ROLES.ADMIN),
+  projectController.linkRepository
+);
+
+router.delete(
+  '/:projectId/repository',
+  validateRequest({ params: validateProjectIdParam }),
+  requireProjectRole(PROJECT_ROLES.ADMIN),
+  projectController.unlinkRepository
 );
 
 module.exports = router;

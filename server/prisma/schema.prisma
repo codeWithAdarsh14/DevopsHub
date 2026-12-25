@@ -40,6 +40,12 @@ enum DeploymentStatus {
   ROLLED_BACK
 }
 
+enum WebhookDeliveryStatus {
+  RECEIVED
+  PROCESSED
+  FAILED
+}
+
 model User {
   id             String               @id @default(uuid()) @db.Uuid
   email          String               @unique
@@ -52,11 +58,12 @@ model User {
   createdAt      DateTime             @default(now())
   updatedAt      DateTime             @updatedAt
 
-  installations      GitHubInstallation[]
-  projects           Project[]
-  refreshTokens      RefreshToken[]
-  projectMemberships ProjectMember[]
-  auditLogs          AuditLog[]
+  installations       GitHubInstallation[]
+  githubInstallStates GitHubInstallState[]
+  projects            Project[]
+  refreshTokens       RefreshToken[]
+  projectMemberships  ProjectMember[]
+  auditLogs           AuditLog[]
 }
 
 model ProjectMember {
@@ -106,13 +113,18 @@ model RefreshToken {
 }
 
 model GitHubInstallation {
-  id             String    @id @default(uuid()) @db.Uuid
-  userId         String    @db.Uuid
-  installationId BigInt    @unique
-  accountLogin   String
-  accountType    String
-  createdAt      DateTime  @default(now())
-  updatedAt      DateTime  @updatedAt
+  id                  String    @id @default(uuid()) @db.Uuid
+  userId              String    @db.Uuid
+  installationId      BigInt    @unique
+  accountId           BigInt?
+  accountLogin        String
+  accountType         String
+  // Expected values: "all" or "selected"
+  repositorySelection String?
+  suspendedAt         DateTime?
+  removedAt           DateTime?
+  createdAt           DateTime  @default(now())
+  updatedAt           DateTime  @updatedAt
 
   user     User      @relation(fields: [userId], references: [id], onDelete: Cascade)
   projects Project[]
@@ -120,14 +132,49 @@ model GitHubInstallation {
   @@index([userId])
 }
 
+model GitHubInstallState {
+  id         String    @id @default(uuid()) @db.Uuid
+  userId     String    @db.Uuid
+  stateHash  String    @unique
+  expiresAt  DateTime
+  consumedAt DateTime?
+  createdAt  DateTime  @default(now())
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+  @@index([expiresAt])
+}
+
+model GitHubWebhookDelivery {
+  id             String                @id @default(uuid()) @db.Uuid
+  deliveryId     String                @unique
+  event          String
+  action         String?
+  installationId BigInt?
+  repositoryId   BigInt?
+  status         WebhookDeliveryStatus @default(RECEIVED)
+  receivedAt     DateTime              @default(now())
+  processedAt    DateTime?
+  updatedAt      DateTime              @updatedAt
+
+  @@index([event])
+  @@index([installationId])
+  @@index([receivedAt])
+  @@index([status])
+}
+
 model Project {
   id             String              @id @default(uuid()) @db.Uuid
   userId         String              @db.Uuid
   installationId String?             @db.Uuid
   name           String
-  githubRepoId   BigInt              @unique
-  repoFullName   String
+  githubRepoId   BigInt?             @unique
+  repoFullName   String?
   defaultBranch  String              @default("main")
+  isPrivate      Boolean?
+  htmlUrl        String?
+  syncedAt       DateTime?
   createdAt      DateTime            @default(now())
   updatedAt      DateTime            @updatedAt
 
