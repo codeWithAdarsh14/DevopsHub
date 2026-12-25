@@ -64,3 +64,65 @@ Four distinct trust boundaries are kept strictly separate:
    - GitHub signs the exact raw byte payload (`X-Hub-Signature-256`); re-serializing parsed JSON can alter whitespace/key order and break HMAC verification. Retries are handled idempotently using a unique `deliveryId` table (`RECEIVED` / `PROCESSED` / `FAILED`), stale-lease recovery, and timestamp-based lease fencing inside a database transaction.
 4. **What happens when project ownership is transferred on a project with a linked GitHub repository?**
    - `Project.userId` and `ProjectMember` `OWNER` roles update atomically, while `GitHubInstallation.userId` remains with the original installer. Authorization checks on installation endpoints always verify `installation.userId === req.user.id`, so the new project owner cannot abuse the previous owner's installation token.
+
+---
+
+## 7. Pipeline & Execution Schema Decisions
+
+- **`Pipeline` vs. `PipelineExecution` vs. `Deployment`:**
+  - `Pipeline` represents a configured CI/CD workflow definition on a `Project` (with optional `branch` filter and `isActive` flag).
+  - `PipelineExecution` represents an individual run instance of a `Pipeline`.
+  - `Deployment` remains decoupled from `PipelineExecution` (referencing `executionId` optionally with `onDelete: SetNull`) so environment rollouts are tracked independently of CI runs.
+- **Workflow ID vs. Run ID:**
+  - `Pipeline.githubWorkflowId` (`BigInt? @unique`) identifies the GitHub Actions workflow definition.
+  - `PipelineExecution.githubRunId` (`BigInt? @unique`) identifies an individual workflow run, paired with `runNumber` (`#N`) and `htmlUrl`.
+- **Run Attempts & Reruns:**
+  - `PipelineExecution.runAttempt` (`Int @default(1)`) tracks GitHub Actions re-runs of the same `githubRunId` so re-runs can reset terminal statuses cleanly without creating duplicate run rows.
+- **Raw GitHub Conclusion vs. Normalized Execution Status:**
+  - `PipelineExecution.status` stores the normalized `ExecutionStatus` enum (`QUEUED`, `IN_PROGRESS`, `SUCCESS`, `FAILURE`, `CANCELLED`), while `PipelineExecution.conclusion` preserves the raw GitHub conclusion string (e.g., `timed_out`, `startup_failure`, `skipped`) for diagnostics.
+- **Derived Execution Duration:**
+  - Execution duration is computed at read time from `completedAt - startedAt` rather than persisted as a redundant column, preventing drift.
+- **Pipeline Deactivation Policy:**
+  - Deleting a pipeline in the MVP performs a soft deactivation (`isActive = false`) rather than hard-deleting the `Pipeline` row, preserving historical `PipelineExecution` and `Deployment` audit trails.
+
+---
+
+## 8. Pipeline CRUD & Workflow Verification
+
+- **Route Hierarchy & Authorization:** Mounted at `/api/projects/:projectId/pipelines` with `authMiddleware` → `validateRequest` → `requireProjectRole('VIEWER' | 'ADMIN')`. `SUPER_ADMIN` never bypasses project membership.
+- **Parent-Scoped Queries:** `getPipelineById`, `updatePipeline`, and `deactivatePipeline` always scope by `{ id: pipelineId, projectId }`, returning `404` for cross-project or missing IDs to prevent IDOR/BOLA.
+- **Server-Side Workflow Verification:** `POST /api/projects/:projectId/pipelines` requires a linked repository, verifies that the project's `GitHubInstallation` is owned by the caller (`404`), active (`removedAt === null`), and not suspended (`409`), and verifies the workflow against GitHub's `/repos/{owner}/{repo}/actions/workflows` API (with URL-encoded repo segments)—storing GitHub's canonical `githubWorkflowId` and `workflowPath` rather than trusting client-supplied metadata.
+- **Immutable Workflow Identity:** `PATCH /api/projects/:projectId/pipelines/:pipelineId` explicitly rejects requests containing `githubWorkflowId` or `workflowPath` with HTTP `400` rather than silently stripping them, permitting updates only to `name`, `branch`, and `isActive`.
+- **TOCTOU Prevention & Lock Ordering Without Long DB Locks:** `createPipeline()` verifies repository linkage and installation state *before* calling GitHub (never holding a DB transaction open across external HTTP calls), then opens a short transaction that locks `Project` (`FOR UPDATE`) and then `GitHubInstallation` (`FOR UPDATE`), re-checking repository linkage, `userId`, `suspendedAt`, and `removedAt` immediately before inserting. Because `disconnectInstallation()`, webhook lifecycle handlers, unlink, and ownership transfer never acquire locks in the reverse order (`GitHubInstallation` → `Project`), no deadlock is introduced.
+- **Idempotent Soft Deletion:** `DELETE /api/projects/:projectId/pipelines/:pipelineId` sets `isActive = false` idempotently while keeping `PipelineExecution` and `Deployment` history intact.
+
+---
+
+## 9. PipelineExecution APIs & `workflow_run` Webhook Ingestion
+
+- **Read APIs & Parent-Scoped Isolation:**
+  - `GET /api/projects/:projectId/pipelines/:pipelineId/executions` (paginated `page`/`limit`, max `100`, optional `status` filter, deterministic ordering `createdAt DESC, id DESC`) and `GET .../:executionId`.
+  - Both enforce `authMiddleware` → `validateRequest` → `requireProjectRole('VIEWER')`, with parent-scoped queries (`{ id: executionId, pipelineId, pipeline: { projectId } }`) returning `404` on cross-project/cross-pipeline IDs.
+  - `durationMs` is derived at read time (`completedAt - startedAt`, or `null` if either is absent).
+- **Webhook Lifecycle & Status Mapping (`workflow_run`):**
+  - Reuses raw-body HMAC-SHA256 verification, `GitHubWebhookDelivery` idempotency, stale-lease recovery, and lease fencing without modification.
+  - Supports `requested`, `in_progress`, and `completed`; maps GitHub statuses/conclusions to `ExecutionStatus` (`QUEUED`, `IN_PROGRESS`, `SUCCESS`, `FAILURE`, `CANCELLED`), mapping unrecognized non-null `completed` conclusions to `FAILURE` while preserving the raw `conclusion` string. Unrecognized statuses are safely ignored.
+  - `startedAt` uses `workflow_run.run_started_at` only (never `created_at`); `completedAt` uses `completed_at || updated_at` only for terminal states.
+- **Abort-Free Concurrency & Monotonic State Machine:**
+  - Global lock order is strictly acyclic: **`GitHubWebhookDelivery → Project → GitHubInstallation → PipelineExecution`**.
+  - Inside the lease-fenced transaction, new runs execute `INSERT ... ON CONFLICT ("githubRunId") DO NOTHING` followed by `SELECT ... FOR UPDATE`—avoiding `P2002` inside an aborted PostgreSQL transaction under concurrent distinct `deliveryId`s.
+  - Enforces rerun & transition invariants: lower `runAttempt` ignored; same `runAttempt` blocks `IN_PROGRESS → QUEUED` and makes terminal states immutable (blocking both terminal → non-terminal and terminal → different terminal); higher `runAttempt` updates the existing row in place and resets `completedAt` to `null` if non-terminal.
+- **Debugging & Implementation Lessons:**
+  - In Express 5, `req.query` is a read-only getter, so middleware mutations to `req.query` do not replace raw query strings—controllers must explicitly coerce numeric pagination params (`Number(req.query.page)`) before passing them to Prisma (`skip`/`take`).
+  - Parallel database-heavy test suites against serverless Neon PostgreSQL can trigger transient `P2028` transaction timeouts; running DB integration suites sequentially avoids artificial contention.
+
+### Day 9 Interview Questions & Answers
+
+1. **Why use `INSERT ... ON CONFLICT ("githubRunId") DO NOTHING` + `SELECT ... FOR UPDATE` instead of catching Prisma `P2002` inside a transaction?**
+   - In PostgreSQL, any constraint violation (`23505` / Prisma `P2002`) aborts the current transaction block, causing all subsequent queries in that transaction to fail (`25P02`). `ON CONFLICT DO NOTHING` handles concurrent inserts from distinct `deliveryId`s without aborting the transaction, allowing the losing worker to immediately `SELECT ... FOR UPDATE` the winning row and apply monotonic state transitions.
+2. **How do you prevent out-of-order `workflow_run` webhooks and GitHub reruns from corrupting execution history?**
+   - Each `PipelineExecution` tracks `runAttempt` alongside `status` and raw `conclusion`. Lower `runAttempt` events are ignored (`stale_attempt`), same-attempt transitions are monotonic (`IN_PROGRESS → QUEUED` and any terminal → non-terminal/different-terminal are rejected), and higher `runAttempt` events update the existing run row in place while resetting `completedAt` to `null` for non-terminal states.
+3. **Why is `Pipeline` deletion implemented as soft deactivation (`isActive = false`) instead of a hard `DELETE`?**
+   - Hard-deleting a `Pipeline` would cascade-delete its `PipelineExecution` history and null out `Deployment.executionId`. Soft deactivation preserves historical CI/CD audit trails while preventing new `workflow_run` webhooks from creating executions on deactivated pipelines.
+4. **How are lock-order deadlocks prevented across `createPipeline`, `disconnectInstallation`, `unlinkProjectRepository`, and `workflow_run` webhooks?**
+   - Every multi-table transaction follows a single acyclic lock hierarchy (`GitHubWebhookDelivery → Project → GitHubInstallation → PipelineExecution`), and external GitHub API calls are always executed outside database transactions.

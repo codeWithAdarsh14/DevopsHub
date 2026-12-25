@@ -9,6 +9,76 @@ const SIGNATURE_PREFIX = 'sha256=';
 const HEX_64_REGEX = /^[0-9a-f]{64}$/i;
 const VALID_REPOSITORY_SELECTIONS = new Set(['all', 'selected']);
 const STALE_RECEIVED_LEASE_MS = 2 * 60 * 1000; // 2 minutes
+const SUPPORTED_WORKFLOW_RUN_ACTIONS = new Set([
+  'requested',
+  'in_progress',
+  'completed',
+]);
+const QUEUED_GH_STATUSES = new Set([
+  'queued',
+  'waiting',
+  'pending',
+  'requested',
+]);
+const FAILURE_CONCLUSIONS = new Set([
+  'failure',
+  'timed_out',
+  'startup_failure',
+  'action_required',
+]);
+const CANCELLED_CONCLUSIONS = new Set(['cancelled', 'skipped', 'stale']);
+const TERMINAL_EXECUTION_STATUSES = new Set([
+  'SUCCESS',
+  'FAILURE',
+  'CANCELLED',
+]);
+
+function mapWorkflowRunStatus(ghStatus, rawConclusion) {
+  const status =
+    typeof ghStatus === 'string' ? ghStatus.trim().toLowerCase() : '';
+  const conclusion =
+    typeof rawConclusion === 'string'
+      ? rawConclusion.trim().toLowerCase()
+      : null;
+
+  if (QUEUED_GH_STATUSES.has(status) && conclusion === null) {
+    return 'QUEUED';
+  }
+  if (status === 'in_progress' && conclusion === null) {
+    return 'IN_PROGRESS';
+  }
+  if (status === 'completed') {
+    if (conclusion === 'success') {
+      return 'SUCCESS';
+    }
+    if (FAILURE_CONCLUSIONS.has(conclusion)) {
+      return 'FAILURE';
+    }
+    if (CANCELLED_CONCLUSIONS.has(conclusion)) {
+      return 'CANCELLED';
+    }
+    if (conclusion !== null) {
+      return 'FAILURE';
+    }
+  }
+  return null;
+}
+
+function parseOptionalTimestamp(rawValue) {
+  if (typeof rawValue !== 'string' || !rawValue.trim()) {
+    return null;
+  }
+  const ms = Date.parse(rawValue);
+  return Number.isFinite(ms) ? new Date(ms) : null;
+}
+
+function parsePositiveAttempt(rawAttempt) {
+  const parsed = Number(rawAttempt);
+  if (Number.isInteger(parsed) && parsed >= 1) {
+    return parsed;
+  }
+  return 1;
+}
 
 function verifyWebhookSignature(rawBody, signatureHeader, secret = env.githubWebhookSecret) {
   if (!secret || typeof secret !== 'string') {
@@ -290,6 +360,253 @@ async function dispatchInstallationRepositoriesEvent(action, payload, tx) {
   return { handled: false, reason: 'unsupported_action', invalidateInstallationId: null };
 }
 
+async function dispatchWorkflowRunEvent(action, payload, tx) {
+  if (!SUPPORTED_WORKFLOW_RUN_ACTIONS.has(action)) {
+    return { handled: false, reason: 'unsupported_action', invalidateInstallationId: null };
+  }
+
+  const installationExtId = parseOptionalPositiveBigInt(payload?.installation?.id);
+  const repositoryExtId = parseOptionalPositiveBigInt(payload?.repository?.id);
+  const workflowRun = payload?.workflow_run;
+  const runExtId = parseOptionalPositiveBigInt(workflowRun?.id);
+  const workflowExtId = parseOptionalPositiveBigInt(workflowRun?.workflow_id);
+
+  if (!installationExtId || !repositoryExtId || !runExtId || !workflowExtId) {
+    throw new AppError(
+      'Invalid or missing workflow_run identifiers in webhook payload.',
+      400
+    );
+  }
+
+  const rawConclusion =
+    typeof workflowRun.conclusion === 'string' && workflowRun.conclusion.trim()
+      ? workflowRun.conclusion.trim()
+      : null;
+
+  const incomingStatus = mapWorkflowRunStatus(workflowRun.status, rawConclusion);
+  if (!incomingStatus) {
+    return { handled: false, reason: 'unrecognized_status', invalidateInstallationId: null };
+  }
+
+  // Initial lookup to obtain projectId so we can lock strictly in order:
+  // GitHubWebhookDelivery (already locked) -> Project -> GitHubInstallation -> PipelineExecution
+  const pipelineHint = await tx.pipeline.findUnique({
+    where: { githubWorkflowId: workflowExtId },
+    select: { id: true, projectId: true },
+  });
+
+  if (!pipelineHint) {
+    return { handled: false, reason: 'pipeline_not_found', invalidateInstallationId: null };
+  }
+
+  const lockedProjects = await tx.$queryRaw`
+    SELECT "id", "installationId", "githubRepoId"
+    FROM "Project"
+    WHERE "id" = ${pipelineHint.projectId}::uuid
+    FOR UPDATE
+  `;
+  const lockedProject = lockedProjects?.[0];
+  if (
+    !lockedProject ||
+    !lockedProject.installationId ||
+    lockedProject.githubRepoId !== repositoryExtId
+  ) {
+    return { handled: false, reason: 'repository_mismatch', invalidateInstallationId: null };
+  }
+
+  const lockedInstallations = await tx.$queryRaw`
+    SELECT "id", "installationId", "suspendedAt", "removedAt"
+    FROM "GitHubInstallation"
+    WHERE "id" = ${lockedProject.installationId}::uuid
+    FOR UPDATE
+  `;
+  const lockedInstallation = lockedInstallations?.[0];
+  if (
+    !lockedInstallation ||
+    lockedInstallation.installationId !== installationExtId ||
+    lockedInstallation.removedAt !== null ||
+    lockedInstallation.suspendedAt !== null
+  ) {
+    return { handled: false, reason: 'installation_invalid', invalidateInstallationId: null };
+  }
+
+  const pipeline = await tx.pipeline.findUnique({
+    where: { id: pipelineHint.id },
+    select: { id: true, projectId: true, isActive: true, githubWorkflowId: true },
+  });
+  if (
+    !pipeline ||
+    !pipeline.isActive ||
+    pipeline.projectId !== lockedProject.id ||
+    pipeline.githubWorkflowId !== workflowExtId
+  ) {
+    return { handled: false, reason: 'pipeline_inactive', invalidateInstallationId: null };
+  }
+
+  const isTerminal = TERMINAL_EXECUTION_STATUSES.has(incomingStatus);
+  const runNumber =
+    Number.isInteger(Number(workflowRun.run_number)) &&
+    Number(workflowRun.run_number) > 0
+      ? Number(workflowRun.run_number)
+      : null;
+  const runAttempt = parsePositiveAttempt(workflowRun.run_attempt);
+  const branch =
+    typeof workflowRun.head_branch === 'string' && workflowRun.head_branch.trim()
+      ? workflowRun.head_branch.trim()
+      : null;
+  const commitSha =
+    typeof workflowRun.head_sha === 'string' && workflowRun.head_sha.trim()
+      ? workflowRun.head_sha.trim()
+      : null;
+  const triggerEvent =
+    typeof workflowRun.event === 'string' && workflowRun.event.trim()
+      ? workflowRun.event.trim()
+      : null;
+  const htmlUrl =
+    typeof workflowRun.html_url === 'string' && workflowRun.html_url.trim()
+      ? workflowRun.html_url.trim()
+      : null;
+
+  // Never substitute created_at for actual start time.
+  const startedAt = parseOptionalTimestamp(workflowRun.run_started_at);
+  const completedAt = isTerminal
+    ? parseOptionalTimestamp(workflowRun.completed_at) ||
+      parseOptionalTimestamp(workflowRun.updated_at)
+    : null;
+
+  // Atomic insert avoids P2002 aborting the PostgreSQL transaction under concurrent
+  // workflow_run deliveries with distinct deliveryIds.
+  const insertedCount = await tx.$executeRaw`
+    INSERT INTO "PipelineExecution" (
+      "id", "pipelineId", "provider", "githubRunId", "runNumber", "runAttempt",
+      "status", "conclusion", "branch", "commitSha", "triggerEvent", "htmlUrl",
+      "startedAt", "completedAt", "createdAt", "updatedAt"
+    )
+    VALUES (
+      gen_random_uuid(),
+      ${pipeline.id}::uuid,
+      'GITHUB_ACTIONS'::"ExecutionProvider",
+      ${runExtId},
+      ${runNumber},
+      ${runAttempt},
+      ${incomingStatus}::"ExecutionStatus",
+      ${rawConclusion},
+      ${branch},
+      ${commitSha},
+      ${triggerEvent},
+      ${htmlUrl},
+      ${startedAt},
+      ${completedAt},
+      NOW(),
+      NOW()
+    )
+    ON CONFLICT ("githubRunId") DO NOTHING
+  `;
+
+  if (insertedCount === 1) {
+    return {
+      handled: true,
+      action,
+      executionAction: 'created',
+      status: incomingStatus,
+      invalidateInstallationId: null,
+    };
+  }
+
+  // Row already existed: lock it before applying monotonic/rerun transition rules.
+  const lockedExecs = await tx.$queryRaw`
+    SELECT "id", "pipelineId", "runAttempt", "status", "startedAt", "completedAt"
+    FROM "PipelineExecution"
+    WHERE "githubRunId" = ${runExtId}
+    FOR UPDATE
+  `;
+  const existing = lockedExecs?.[0];
+  if (!existing) {
+    return { handled: false, reason: 'execution_not_found', invalidateInstallationId: null };
+  }
+
+  if (existing.pipelineId !== pipeline.id) {
+    return { handled: false, reason: 'pipeline_mismatch', invalidateInstallationId: null };
+  }
+
+  if (runAttempt < existing.runAttempt) {
+    return { handled: false, reason: 'stale_attempt', invalidateInstallationId: null };
+  }
+
+  if (runAttempt > existing.runAttempt) {
+    await tx.pipelineExecution.update({
+      where: { id: existing.id },
+      data: {
+        runNumber,
+        runAttempt,
+        status: incomingStatus,
+        conclusion: rawConclusion,
+        branch,
+        commitSha,
+        triggerEvent,
+        htmlUrl,
+        startedAt,
+        completedAt: isTerminal ? completedAt : null,
+      },
+    });
+    return {
+      handled: true,
+      action,
+      executionAction: 'rerun_updated',
+      status: incomingStatus,
+      invalidateInstallationId: null,
+    };
+  }
+
+  // Same runAttempt: enforce monotonic state machine & terminal immutability.
+  const existingIsTerminal = TERMINAL_EXECUTION_STATUSES.has(existing.status);
+  if (existingIsTerminal) {
+    if (existing.status === incomingStatus) {
+      return {
+        handled: false,
+        reason: 'duplicate_terminal_ignored',
+        invalidateInstallationId: null,
+      };
+    }
+    return {
+      handled: false,
+      reason: 'terminal_state_protected',
+      invalidateInstallationId: null,
+    };
+  }
+
+  if (existing.status === 'IN_PROGRESS' && incomingStatus === 'QUEUED') {
+    return {
+      handled: false,
+      reason: 'status_regression_prevented',
+      invalidateInstallationId: null,
+    };
+  }
+
+  await tx.pipelineExecution.update({
+    where: { id: existing.id },
+    data: {
+      runNumber,
+      status: incomingStatus,
+      conclusion: rawConclusion,
+      branch,
+      commitSha,
+      triggerEvent,
+      htmlUrl,
+      startedAt: startedAt || existing.startedAt,
+      completedAt: isTerminal ? completedAt : null,
+    },
+  });
+
+  return {
+    handled: true,
+    action,
+    executionAction: 'updated',
+    status: incomingStatus,
+    invalidateInstallationId: null,
+  };
+}
+
 async function processWebhook({
   rawBody,
   signatureHeader,
@@ -379,6 +696,8 @@ async function processWebhook({
             payload,
             tx
           );
+        } else if (normalizedEvent === 'workflow_run') {
+          dispatchResult = await dispatchWorkflowRunEvent(action, payload, tx);
         } else {
           dispatchResult = {
             handled: false,
@@ -420,6 +739,7 @@ async function processWebhook({
 
 module.exports = {
   STALE_RECEIVED_LEASE_MS,
+  mapWorkflowRunStatus,
   verifyWebhookSignature,
   claimDelivery,
   processWebhook,

@@ -13,6 +13,8 @@
     "test:github:repos": "node scripts/test-github-repos.js",
     "test:github:webhooks": "node scripts/test-github-webhooks.js",
     "test:github:e2e": "node scripts/test-github-e2e.js",
+    "test:pipelines": "node scripts/test-pipelines.js",
+    "test:executions": "node scripts/test-pipeline-executions.js",
     "prisma:generate": "prisma generate",
     "prisma:migrate": "prisma migrate dev",
     "prisma:validate": "prisma validate"

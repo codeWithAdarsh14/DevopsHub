@@ -195,6 +195,7 @@ model Pipeline {
   provider         ExecutionProvider @default(GITHUB_ACTIONS)
   githubWorkflowId BigInt?           @unique
   workflowPath     String?
+  branch           String?
   isActive         Boolean           @default(true)
   createdAt        DateTime          @default(now())
   updatedAt        DateTime          @updatedAt
@@ -210,10 +211,14 @@ model PipelineExecution {
   pipelineId   String            @db.Uuid
   provider     ExecutionProvider @default(GITHUB_ACTIONS)
   githubRunId  BigInt?           @unique
+  runNumber    Int?
+  runAttempt   Int               @default(1)
   status       ExecutionStatus   @default(QUEUED)
+  conclusion   String?
   branch       String?
   commitSha    String?
   triggerEvent String?
+  htmlUrl      String?
   startedAt    DateTime?
   completedAt  DateTime?
   createdAt    DateTime          @default(now())
@@ -223,6 +228,7 @@ model PipelineExecution {
   deployments Deployment[]
 
   @@index([pipelineId])
+  @@index([pipelineId, createdAt])
   @@index([status])
   @@index([createdAt])
 }

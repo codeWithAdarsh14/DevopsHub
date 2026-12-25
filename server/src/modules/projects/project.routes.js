@@ -14,6 +14,7 @@ const {
   validateLinkRepositoryBody,
 } = require('./project.validation');
 const projectController = require('./project.controller');
+const pipelineRoutes = require('../pipelines/pipeline.routes');
 
 const router = express.Router();
 
@@ -112,5 +113,7 @@ router.delete(
   requireProjectRole(PROJECT_ROLES.ADMIN),
   projectController.unlinkRepository
 );
+
+router.use('/:projectId/pipelines', pipelineRoutes);
 
 module.exports = router;

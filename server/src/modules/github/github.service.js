@@ -497,6 +497,119 @@ async function findVerifiedRepositoryInInstallation(
   throw new AppError('Repository not found in this GitHub installation.', 404);
 }
 
+async function fetchRepositoryWorkflowsPage(
+  installationId,
+  repoFullName,
+  { page = 1, perPage = 100, fetchImpl = globalThis.fetch } = {}
+) {
+  const parts = String(repoFullName || '').split('/');
+  if (parts.length !== 2 || !parts[0] || !parts[1]) {
+    throw new AppError('Invalid linked repository full name.', 400);
+  }
+  const encodedRepo = `${encodeURIComponent(parts[0])}/${encodeURIComponent(parts[1])}`;
+  const token = await getInstallationAccessToken(installationId, { fetchImpl });
+  const url = `${GITHUB_API_BASE_URL}/repos/${encodedRepo}/actions/workflows?per_page=${perPage}&page=${page}`;
+
+  let response;
+  try {
+    response = await fetchImpl(url, {
+      method: 'GET',
+      headers: {
+        Accept: 'application/vnd.github+json',
+        Authorization: `Bearer ${token}`,
+        'X-GitHub-Api-Version': GITHUB_API_VERSION,
+        'User-Agent': 'DevOpsHub-App',
+      },
+    });
+  } catch {
+    throw new AppError('Failed to reach GitHub API.', 502);
+  }
+
+  if (!response.ok) {
+    if (response.status === 404) {
+      throw new AppError('GitHub repository workflows not found.', 404);
+    }
+    if (response.status === 401 || response.status === 403) {
+      throw new AppError('GitHub API authorization failed.', 502);
+    }
+    if (response.status === 429) {
+      throw new AppError('GitHub API rate limit exceeded.', 429);
+    }
+    throw new AppError(
+      `GitHub API request failed with status ${response.status}.`,
+      502
+    );
+  }
+
+  let data;
+  try {
+    data = await response.json();
+  } catch {
+    throw new AppError('Invalid response received from GitHub API.', 502);
+  }
+
+  if (!Array.isArray(data?.workflows)) {
+    throw new AppError('GitHub API returned an invalid workflows payload.', 502);
+  }
+
+  const totalCount =
+    typeof data.total_count === 'number'
+      ? data.total_count
+      : data.workflows.length;
+
+  return {
+    workflows: data.workflows,
+    hasNextPage: page * perPage < totalCount,
+  };
+}
+
+async function findVerifiedWorkflowInRepository(
+  installationId,
+  repoFullName,
+  { githubWorkflowId = null, workflowPath = null, fetchImpl = globalThis.fetch } = {}
+) {
+  const targetId = githubWorkflowId !== null ? String(githubWorkflowId) : null;
+  const targetPath = workflowPath !== null ? String(workflowPath).trim() : null;
+  let page = 1;
+
+  while (page <= 10) {
+    const result = await fetchRepositoryWorkflowsPage(
+      installationId,
+      repoFullName,
+      { page, perPage: 100, fetchImpl }
+    );
+
+    const match = result.workflows.find((wf) => {
+      if (targetId !== null && targetPath !== null) {
+        return String(wf.id) === targetId && wf.path === targetPath;
+      }
+      if (targetId !== null) {
+        return String(wf.id) === targetId;
+      }
+      return wf.path === targetPath;
+    });
+
+    if (match) {
+      const parsedId = BigInt(String(match.id));
+      if (parsedId <= 0n) {
+        throw new AppError('GitHub returned an invalid workflow ID.', 502);
+      }
+      return {
+        id: parsedId,
+        name: typeof match.name === 'string' ? match.name : '',
+        path: typeof match.path === 'string' ? match.path : null,
+      };
+    }
+
+    if (!result.hasNextPage) {
+      break;
+    }
+    page += 1;
+  }
+
+  throw new AppError('GitHub workflow not found in repository.', 404);
+}
+
 module.exports = {
   INSTALL_STATE_TTL_MS,
   SAFE_INSTALLATION_SELECT,
@@ -509,4 +622,5 @@ module.exports = {
   getActiveOwnedInstallation,
   listInstallationRepositories,
   findVerifiedRepositoryInInstallation,
+  findVerifiedWorkflowInRepository,
 };
