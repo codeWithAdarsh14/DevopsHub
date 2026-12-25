@@ -84,9 +84,10 @@ async function updateUserPlatformRole(actorId, targetUserId, nextRole) {
   }
 
   return prisma.$transaction(async (tx) => {
-    // Lock all SUPER_ADMIN rows so concurrent demotions cannot remove the last SUPER_ADMIN.
+    // Lock all SUPER_ADMIN rows in deterministic order so concurrent demotions
+    // cannot remove the last SUPER_ADMIN or invert row locks.
     await tx.$queryRaw`
-      SELECT "id" FROM "User" WHERE "role" = 'SUPER_ADMIN'::"PlatformRole" FOR UPDATE
+      SELECT "id" FROM "User" WHERE "role" = 'SUPER_ADMIN'::"PlatformRole" ORDER BY "id" FOR UPDATE
     `;
 
     const target = await tx.user.findUnique({

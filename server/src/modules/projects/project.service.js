@@ -1,11 +1,18 @@
 const { prisma } = require('../../config/prisma');
 const AppError = require('../../utils/appError');
-const { SAFE_USER_SELECT } = require('../../middleware/authMiddleware');
 const {
   PROJECT_ROLES,
   canAssignRole,
   canModifyMember,
 } = require('./project.permissions');
+
+const PROJECT_MEMBER_USER_SELECT = {
+  id: true,
+  name: true,
+  email: true,
+  githubUsername: true,
+  avatarUrl: true,
+};
 
 const MEMBER_SELECT = {
   id: true,
@@ -15,18 +22,19 @@ const MEMBER_SELECT = {
   createdAt: true,
   updatedAt: true,
   user: {
-    select: SAFE_USER_SELECT,
+    select: PROJECT_MEMBER_USER_SELECT,
   },
 };
 
 // Locks the project row inside a transaction to serialize last-owner & ownership mutations.
 async function lockProjectRow(tx, projectId) {
   const rows = await tx.$queryRaw`
-    SELECT "id" FROM "Project" WHERE "id" = ${projectId}::uuid FOR UPDATE
+    SELECT "id", "userId" FROM "Project" WHERE "id" = ${projectId}::uuid FOR UPDATE
   `;
   if (!rows || rows.length === 0) {
     throw new AppError('Project not found.', 404);
   }
+  return rows[0];
 }
 
 async function listProjectsForUser(userId) {
@@ -178,7 +186,7 @@ async function addMember(projectId, actorRole, { userId, role }) {
 
 async function updateMemberRole(projectId, memberId, actorRole, nextRole) {
   return prisma.$transaction(async (tx) => {
-    await lockProjectRow(tx, projectId);
+    const lockedProject = await lockProjectRow(tx, projectId);
 
     const target = await tx.projectMember.findFirst({
       where: {
@@ -198,6 +206,13 @@ async function updateMemberRole(projectId, memberId, actorRole, nextRole) {
 
     if (!canModifyMember(actorRole, target.role, nextRole)) {
       throw new AppError('Insufficient permissions to modify this member role.', 403);
+    }
+
+    if (target.userId === lockedProject.userId && nextRole !== PROJECT_ROLES.OWNER) {
+      throw new AppError(
+        'Cannot demote the canonical project owner. Transfer ownership first.',
+        409
+      );
     }
 
     if (target.role === PROJECT_ROLES.OWNER && nextRole !== PROJECT_ROLES.OWNER) {
@@ -222,7 +237,7 @@ async function updateMemberRole(projectId, memberId, actorRole, nextRole) {
 
 async function removeMember(projectId, memberId, actorRole) {
   return prisma.$transaction(async (tx) => {
-    await lockProjectRow(tx, projectId);
+    const lockedProject = await lockProjectRow(tx, projectId);
 
     const target = await tx.projectMember.findFirst({
       where: {
@@ -242,6 +257,13 @@ async function removeMember(projectId, memberId, actorRole) {
 
     if (!canModifyMember(actorRole, target.role)) {
       throw new AppError('Insufficient permissions to remove this member.', 403);
+    }
+
+    if (target.userId === lockedProject.userId) {
+      throw new AppError(
+        'Cannot remove the canonical project owner. Transfer ownership first.',
+        409
+      );
     }
 
     if (target.role === PROJECT_ROLES.OWNER) {
@@ -268,7 +290,14 @@ async function transferOwnership(projectId, currentOwnerUserId, newOwnerUserId) 
   }
 
   return prisma.$transaction(async (tx) => {
-    await lockProjectRow(tx, projectId);
+    const lockedProject = await lockProjectRow(tx, projectId);
+
+    if (lockedProject.userId !== currentOwnerUserId) {
+      throw new AppError(
+        'Only the canonical project owner can transfer ownership.',
+        403
+      );
+    }
 
     const currentOwnerMember = await tx.projectMember.findUnique({
       where: {
@@ -281,7 +310,10 @@ async function transferOwnership(projectId, currentOwnerUserId, newOwnerUserId) 
     });
 
     if (!currentOwnerMember || currentOwnerMember.role !== PROJECT_ROLES.OWNER) {
-      throw new AppError('Only a project owner can transfer ownership.', 403);
+      throw new AppError(
+        'Only the canonical project owner can transfer ownership.',
+        403
+      );
     }
 
     const newOwnerUser = await tx.user.findUnique({
