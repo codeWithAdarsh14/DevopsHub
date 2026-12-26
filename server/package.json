@@ -15,19 +15,27 @@
     "test:github:e2e": "node scripts/test-github-e2e.js",
     "test:pipelines": "node scripts/test-pipelines.js",
     "test:executions": "node scripts/test-pipeline-executions.js",
+    "test:webhook:queue": "node scripts/test-webhook-queue.js",
+    "test:realtime": "node scripts/test-realtime.js",
+    "worker:webhooks": "node worker/webhook.worker.js",
     "prisma:generate": "prisma generate",
     "prisma:migrate": "prisma migrate dev",
     "prisma:validate": "prisma validate"
   },
   "dependencies": {
     "@prisma/client": "^6.6.0",
+    "@socket.io/redis-adapter": "^8.3.0",
+    "@socket.io/redis-emitter": "^5.1.0",
     "bcryptjs": "^3.0.3",
+    "bullmq": "^6.9.2",
     "cookie-parser": "^1.4.7",
     "cors": "^2.8.5",
     "dotenv": "^16.5.0",
     "express": "^5.1.0",
     "express-rate-limit": "^8.7.6",
-    "jsonwebtoken": "^9.0.3"
+    "ioredis": "^6.2.0",
+    "jsonwebtoken": "^9.0.3",
+    "socket.io": "^4.8.4"
   },
   "devDependencies": {
     "nodemon": "^3.1.9",

@@ -126,3 +126,53 @@ Four distinct trust boundaries are kept strictly separate:
    - Hard-deleting a `Pipeline` would cascade-delete its `PipelineExecution` history and null out `Deployment.executionId`. Soft deactivation preserves historical CI/CD audit trails while preventing new `workflow_run` webhooks from creating executions on deactivated pipelines.
 4. **How are lock-order deadlocks prevented across `createPipeline`, `disconnectInstallation`, `unlinkProjectRepository`, and `workflow_run` webhooks?**
    - Every multi-table transaction follows a single acyclic lock hierarchy (`GitHubWebhookDelivery → Project → GitHubInstallation → PipelineExecution`), and external GitHub API calls are always executed outside database transactions.
+
+---
+
+## 10. Day 10 Stage 2: Background-Job & Real-Time Infrastructure Foundation
+
+- **Installed Dependencies (`server/package.json`):**
+  - Added `bullmq` (`^6.9.2`), `ioredis` (`^6.2.0`), `socket.io` (`^4.8.4`), `@socket.io/redis-adapter` (`^8.3.0`), and `@socket.io/redis-emitter` (`^5.1.0`). No frontend packages (`socket.io-client`) were installed in Stage 2.
+  - Confirmed `bullmq@6.9.2` declares `peerDeps.ioredis >= 5.0.0`, compatible with `ioredis@6.2.0`.
+- **Feature-Flagged Redis Configuration (`server/src/config/env.js`, `.env.example`):**
+  - Added optional `REDIS_URL` and `ENABLE_WEBHOOK_QUEUE` (default `false` via strict `parseBooleanEnv` accepting only `true`/`false`).
+  - `validateRedisConfig()` validates non-empty `redis://` or `rediss://` URIs only when Redis features are invoked and never includes connection URIs or credentials in error messages or logs.
+  - Application startup and existing synchronous webhook behavior continue with zero Redis dependency when `ENABLE_WEBHOOK_QUEUE=false`.
+- **Additive Schema Changes (`GitHubWebhookDelivery`):**
+  - Migration `20261226073603_add_webhook_queue_timestamps` adds nullable `queuedAt` and `processingStartedAt` timestamps plus a composite `@@index([status, updatedAt])` index to support separating enqueue tracking from worker execution leases during future reconciliation.
+- **Modular Infrastructure Primitives (Not Yet Wired to Webhooks or HTTP Server):**
+  - `server/src/config/redis.js`: lazy `ioredis` client factory (`maxRetriesPerRequest: null`, `enableReadyCheck: true`, `lazyConnect: true`), singleton accessor, safe error logging without URIs/credentials, and graceful disconnect helpers.
+  - `server/src/queues/webhook.queue.js`: lazy BullMQ `Queue` (`github-webhooks`) with default retry/backoff (`attempts: 5`, exponential `2000ms`), `removeOnComplete: true`, `removeOnFail: false`, and graceful shutdown.
+  - `server/src/config/socket.js`: Socket.IO `Server` initialization helper attaching `@socket.io/redis-adapter` only when `REDIS_URL` is configured, plus graceful shutdown.
+  - `server/src/config/redisEmitter.js`: lazy `@socket.io/redis-emitter` wrapper for publishing Socket.IO events from future worker processes.
+
+### Day 10 Stage 3: BullMQ Webhook Processing, Worker & Reconciliation
+
+- **Queue-Aware Webhook Ingestion (`webhook.service.js`, `webhook.controller.js`):**
+  - Extracted shared `validateAndParseWebhook()` (HMAC-SHA256 verification, header validation, JSON parsing) and `executeClaimedDelivery()` (fenced transaction preserving lock order `GitHubWebhookDelivery → Project → GitHubInstallation → PipelineExecution`).
+  - When `ENABLE_WEBHOOK_QUEUE=false` (default), `processWebhook()` runs identically to before (synchronous HTTP 200).
+  - When enabled, `enqueueWebhook()` uses deterministic `jobId = deliveryId`, sets `queuedAt` only after `queue.add()` succeeds (returning HTTP `202`), marks the row `FAILED` (fenced) and returns HTTP `503` on enqueue failure, and handles unqueued `RECEIVED` (`queuedAt = null`) rows by inspecting `queue.getJob(deliveryId)` (healing `queuedAt` if queued/active, or failing closed with `503` if Redis is unavailable).
+- **Dedicated Worker & Lease Heartbeat (`server/worker/webhookProcessor.js`, `server/worker/webhook.worker.js`):**
+  - Standalone worker entrypoint (`npm run worker:webhooks`) refuses to start or connect to Redis when `ENABLE_WEBHOOK_QUEUE=false`, and shuts down gracefully on `SIGINT`/`SIGTERM`.
+  - Acquires an execution lease via `acquireWorkerLease()` (`processingStartedAt`, `updatedAt`) with `OR: [{ processingStartedAt: null }, { updatedAt: { lte: staleCutoff } }]`.
+  - Renews leases on an interval (`30s`) using exact `updatedAt = currentLeaseTimestamp` fencing, stops and awaits any in-flight heartbeat **before** entering `executeClaimedDelivery()`, and aborts without domain mutations if the lease is lost.
+  - Transient errors with attempts remaining release the lease (`processingStartedAt = null`) so BullMQ retries can run immediately before the 2-minute timeout; exhausted attempts or permanent 4xx errors (excluding 409/429) transition to `FAILED` (fenced) and throw `UnrecoverableError` for permanent errors; hard crashes leave the lease intact for stale-lease recovery.
+- **Bounded Queue-State-Aware Reconciliation (`server/worker/reconcileWebhooks.js`):**
+  - Queries bounded batches (`take: 50`) of `RECEIVED` records matching: `queuedAt = null` past `30s`, `queuedAt != null` with no worker lease past `60s`, or expired processing leases past `2m`.
+  - Never touches legitimate `waiting`/`delayed`/`prioritized`/`waiting-children` backlog or `active` jobs; heals `queuedAt` when a queued job exists with `queuedAt = null`; removes dead `failed` (or stale `completed`) BullMQ jobs before marking `FAILED`; marks missing Redis jobs recoverably `FAILED` (requiring manual GitHub redelivery if Redis lost the job after HTTP `202`).
+  - Stops cleanly without mutating DB rows if Redis is unavailable.
+
+### Day 10 Stage 4: Socket.IO Authentication, Project Rooms & Real-Time Events
+
+- **HTTP Server & Graceful Shutdown (`server/src/server.js`, `server/src/config/socket.js`):**
+  - Switched `app.listen()` to `http.createServer(app)` and attached Socket.IO via `initSocketServer(server)`.
+  - Attaches `@socket.io/redis-adapter` only when `REDIS_URL` is configured; runs cleanly in-memory with zero Redis dependency when unconfigured.
+  - Shutdown closes Socket.IO, Redis adapter/emitter/queue clients, the HTTP server, and Prisma in order.
+- **JWT Handshake Auth & Scoped Room Authorization (`server/src/config/socket.js`):**
+  - Authenticates handshakes (`handshake.auth.token` or `Authorization: Bearer`) using existing `verifyAccessToken()` (signature, issuer, audience, expiry) and loads the user from PostgreSQL with `SAFE_USER_SELECT`.
+  - Stores only `{ id, name, role }` in `socket.data.user`; never trusts client-supplied user IDs or roles.
+  - Auto-joins `user:<userId>` on connect. `project:join` validates UUID format and verifies `ProjectMember` in PostgreSQL before joining `project:<projectId>`; `SUPER_ADMIN` does **not** bypass membership checks, and no arbitrary room-join event exists.
+- **Post-Commit Targeted Eviction & Broadcasts (`server/src/config/realtime.js`, `project.service.js`, `webhook.service.js`):**
+  - `removeMember()` calls `publishProjectAccessRevoked()` **after** the DB transaction commits: `in('user:' + targetUserId).socketsLeave('project:' + projectId)` plus `project:access-revoked` to `user:<targetUserId>`, leaving the user connected for other projects and leaving other members unaffected.
+  - `dispatchWorkflowRunEvent()` attaches `realtimeEvent` only on actual `created` / `rerun_updated` / `updated` execution mutations (never on ignored, stale, duplicate terminal, or regression-prevented deliveries).
+  - `executeClaimedDelivery()` publishes allowlisted `pipeline:execution-updated` strictly **after** commit using `getSocketServer()` or `@socket.io/redis-emitter` (for separate worker processes). No tokens, payloads, secrets, or sensitive user data are broadcast.

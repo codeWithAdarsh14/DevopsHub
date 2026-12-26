@@ -1,4 +1,5 @@
 const { prisma } = require('../../config/prisma');
+const { publishProjectAccessRevoked } = require('../../config/realtime');
 const AppError = require('../../utils/appError');
 const {
   PROJECT_ROLES,
@@ -245,8 +246,8 @@ async function updateMemberRole(projectId, memberId, actorRole, nextRole) {
   });
 }
 
-async function removeMember(projectId, memberId, actorRole) {
-  return prisma.$transaction(async (tx) => {
+async function removeMember(projectId, memberId, actorRole, realtimeOptions = {}) {
+  const removed = await prisma.$transaction(async (tx) => {
     const lockedProject = await lockProjectRow(tx, projectId);
 
     const target = await tx.projectMember.findFirst({
@@ -291,6 +292,20 @@ async function removeMember(projectId, memberId, actorRole) {
     await tx.projectMember.delete({
       where: { id: target.id },
     });
+
+    return { memberId: target.id, userId: target.userId };
+  });
+
+  // Evict only the removed user's sockets AFTER the transaction commits.
+  const publishFn =
+    typeof realtimeOptions.publishRevokedFn === 'function'
+      ? realtimeOptions.publishRevokedFn
+      : publishProjectAccessRevoked;
+  await publishFn({
+    projectId,
+    targetUserId: removed.userId,
+    io: realtimeOptions.io,
+    emitter: realtimeOptions.emitter,
   });
 }
 

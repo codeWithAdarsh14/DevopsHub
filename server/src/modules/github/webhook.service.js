@@ -2,6 +2,7 @@ const crypto = require('crypto');
 const env = require('../../config/env');
 const { prisma } = require('../../config/prisma');
 const { invalidateInstallationToken } = require('../../config/github');
+const { publishExecutionUpdated } = require('../../config/realtime');
 const AppError = require('../../utils/appError');
 const { parsePositiveIntString } = require('./github.validation');
 
@@ -9,6 +10,16 @@ const SIGNATURE_PREFIX = 'sha256=';
 const HEX_64_REGEX = /^[0-9a-f]{64}$/i;
 const VALID_REPOSITORY_SELECTIONS = new Set(['all', 'selected']);
 const STALE_RECEIVED_LEASE_MS = 2 * 60 * 1000; // 2 minutes
+const ENQUEUE_GRACE_MS = 30 * 1000; // 30 seconds
+const QUEUE_MISSING_CHECK_GRACE_MS = 60 * 1000; // 60 seconds
+const LEASE_HEARTBEAT_INTERVAL_MS = 30 * 1000; // 30 seconds
+const ACTIVE_QUEUE_STATES = new Set([
+  'waiting',
+  'delayed',
+  'prioritized',
+  'waiting-children',
+  'active',
+]);
 const SUPPORTED_WORKFLOW_RUN_ACTIONS = new Set([
   'requested',
   'in_progress',
@@ -476,7 +487,7 @@ async function dispatchWorkflowRunEvent(action, payload, tx) {
 
   // Atomic insert avoids P2002 aborting the PostgreSQL transaction under concurrent
   // workflow_run deliveries with distinct deliveryIds.
-  const insertedCount = await tx.$executeRaw`
+  const insertedRows = await tx.$queryRaw`
     INSERT INTO "PipelineExecution" (
       "id", "pipelineId", "provider", "githubRunId", "runNumber", "runAttempt",
       "status", "conclusion", "branch", "commitSha", "triggerEvent", "htmlUrl",
@@ -501,15 +512,21 @@ async function dispatchWorkflowRunEvent(action, payload, tx) {
       NOW()
     )
     ON CONFLICT ("githubRunId") DO NOTHING
+    RETURNING "id", "pipelineId", "status", "conclusion", "runNumber", "runAttempt",
+              "branch", "startedAt", "completedAt", "updatedAt"
   `;
 
-  if (insertedCount === 1) {
+  if (insertedRows && insertedRows.length === 1) {
     return {
       handled: true,
       action,
       executionAction: 'created',
       status: incomingStatus,
       invalidateInstallationId: null,
+      realtimeEvent: {
+        projectId: lockedProject.id,
+        execution: insertedRows[0],
+      },
     };
   }
 
@@ -534,7 +551,7 @@ async function dispatchWorkflowRunEvent(action, payload, tx) {
   }
 
   if (runAttempt > existing.runAttempt) {
-    await tx.pipelineExecution.update({
+    const updatedExec = await tx.pipelineExecution.update({
       where: { id: existing.id },
       data: {
         runNumber,
@@ -548,6 +565,18 @@ async function dispatchWorkflowRunEvent(action, payload, tx) {
         startedAt,
         completedAt: isTerminal ? completedAt : null,
       },
+      select: {
+        id: true,
+        pipelineId: true,
+        status: true,
+        conclusion: true,
+        runNumber: true,
+        runAttempt: true,
+        branch: true,
+        startedAt: true,
+        completedAt: true,
+        updatedAt: true,
+      },
     });
     return {
       handled: true,
@@ -555,6 +584,10 @@ async function dispatchWorkflowRunEvent(action, payload, tx) {
       executionAction: 'rerun_updated',
       status: incomingStatus,
       invalidateInstallationId: null,
+      realtimeEvent: {
+        projectId: lockedProject.id,
+        execution: updatedExec,
+      },
     };
   }
 
@@ -583,7 +616,7 @@ async function dispatchWorkflowRunEvent(action, payload, tx) {
     };
   }
 
-  await tx.pipelineExecution.update({
+  const updatedExec = await tx.pipelineExecution.update({
     where: { id: existing.id },
     data: {
       runNumber,
@@ -596,6 +629,18 @@ async function dispatchWorkflowRunEvent(action, payload, tx) {
       startedAt: startedAt || existing.startedAt,
       completedAt: isTerminal ? completedAt : null,
     },
+    select: {
+      id: true,
+      pipelineId: true,
+      status: true,
+      conclusion: true,
+      runNumber: true,
+      runAttempt: true,
+      branch: true,
+      startedAt: true,
+      completedAt: true,
+      updatedAt: true,
+    },
   });
 
   return {
@@ -604,16 +649,14 @@ async function dispatchWorkflowRunEvent(action, payload, tx) {
     executionAction: 'updated',
     status: incomingStatus,
     invalidateInstallationId: null,
+    realtimeEvent: {
+      projectId: lockedProject.id,
+      execution: updatedExec,
+    },
   };
 }
 
-async function processWebhook({
-  rawBody,
-  signatureHeader,
-  deliveryId,
-  event,
-  receivedLeaseMs = STALE_RECEIVED_LEASE_MS,
-}) {
+function validateAndParseWebhook({ rawBody, signatureHeader, deliveryId, event }) {
   // 1. Verify HMAC-SHA256 signature BEFORE JSON parsing or any database writes.
   verifyWebhookSignature(rawBody, signatureHeader);
 
@@ -645,38 +688,39 @@ async function processWebhook({
   const installationId = parseOptionalPositiveBigInt(payload?.installation?.id);
   const repositoryId = parseOptionalPositiveBigInt(payload?.repository?.id);
 
-  // 4. Claim delivery idempotently.
-  const claim = await claimDelivery({
+  return {
     deliveryId: normalizedDeliveryId,
     event: normalizedEvent,
     action,
     installationId,
     repositoryId,
-    receivedLeaseMs,
-  });
+    payload,
+  };
+}
 
-  if (!claim.shouldProcess) {
-    return {
-      duplicate: true,
-      deliveryId: normalizedDeliveryId,
-      status: claim.duplicateStatus,
-    };
-  }
-
-  // 5. Fence on lease ownership, dispatch event, and mark PROCESSED atomically.
-  try {
-    const { outcome, invalidateInstallationId } = await prisma.$transaction(
+async function executeClaimedDelivery({
+  deliveryRecordId,
+  leaseTimestamp,
+  event,
+  action,
+  payload,
+  publishExecutionUpdatedFn = publishExecutionUpdated,
+}) {
+  // Lock order: GitHubWebhookDelivery -> Project -> GitHubInstallation -> PipelineExecution
+  const { outcome, invalidateInstallationId, realtimeEvent } =
+    await prisma.$transaction(
       async (tx) => {
         // Acquire row lock and verify this worker still owns the active lease.
         const fenced = await tx.gitHubWebhookDelivery.updateMany({
           where: {
-            id: claim.deliveryRecordId,
+            id: deliveryRecordId,
             status: 'RECEIVED',
-            updatedAt: claim.leaseTimestamp,
+            updatedAt: leaseTimestamp,
           },
           data: {
             status: 'PROCESSED',
             processedAt: new Date(),
+            processingStartedAt: null,
           },
         });
 
@@ -688,15 +732,15 @@ async function processWebhook({
         }
 
         let dispatchResult;
-        if (normalizedEvent === 'installation') {
+        if (event === 'installation') {
           dispatchResult = await dispatchInstallationEvent(action, payload, tx);
-        } else if (normalizedEvent === 'installation_repositories') {
+        } else if (event === 'installation_repositories') {
           dispatchResult = await dispatchInstallationRepositoriesEvent(
             action,
             payload,
             tx
           );
-        } else if (normalizedEvent === 'workflow_run') {
+        } else if (event === 'workflow_run') {
           dispatchResult = await dispatchWorkflowRunEvent(action, payload, tx);
         } else {
           dispatchResult = {
@@ -706,18 +750,441 @@ async function processWebhook({
           };
         }
 
-        const { invalidateInstallationId: invId, ...cleanOutcome } = dispatchResult;
-        return { outcome: cleanOutcome, invalidateInstallationId: invId };
-      }
+        const {
+          invalidateInstallationId: invId,
+          realtimeEvent: rtEvent,
+          ...cleanOutcome
+        } = dispatchResult;
+        return {
+          outcome: cleanOutcome,
+          invalidateInstallationId: invId,
+          realtimeEvent: rtEvent || null,
+        };
+      },
+      { maxWait: 10000, timeout: 15000 }
     );
 
-    if (invalidateInstallationId) {
-      invalidateInstallationToken(invalidateInstallationId);
+  if (invalidateInstallationId) {
+    invalidateInstallationToken(invalidateInstallationId);
+  }
+
+  // Publish real-time execution update strictly AFTER transaction commit.
+  if (realtimeEvent && typeof publishExecutionUpdatedFn === 'function') {
+    await publishExecutionUpdatedFn(realtimeEvent);
+  }
+
+  return outcome;
+}
+
+async function acquireWorkerLease({
+  deliveryRecordId,
+  receivedLeaseMs = STALE_RECEIVED_LEASE_MS,
+  now = new Date(),
+}) {
+  const staleCutoff = new Date(now.getTime() - receivedLeaseMs);
+  const updated = await prisma.gitHubWebhookDelivery.updateMany({
+    where: {
+      id: deliveryRecordId,
+      status: 'RECEIVED',
+      OR: [
+        { processingStartedAt: null },
+        { updatedAt: { lte: staleCutoff } },
+      ],
+    },
+    data: {
+      processingStartedAt: now,
+      updatedAt: now,
+    },
+  });
+
+  if (updated.count === 1) {
+    return {
+      acquired: true,
+      leaseTimestamp: now,
+      status: 'RECEIVED',
+    };
+  }
+
+  const existing = await prisma.gitHubWebhookDelivery.findUnique({
+    where: { id: deliveryRecordId },
+    select: { status: true },
+  });
+
+  return {
+    acquired: false,
+    leaseTimestamp: null,
+    status: existing?.status ?? null,
+  };
+}
+
+async function renewWorkerLease({
+  deliveryRecordId,
+  leaseTimestamp,
+  now = new Date(),
+}) {
+  const updated = await prisma.gitHubWebhookDelivery.updateMany({
+    where: {
+      id: deliveryRecordId,
+      status: 'RECEIVED',
+      processingStartedAt: { not: null },
+      updatedAt: leaseTimestamp,
+    },
+    data: {
+      updatedAt: now,
+    },
+  });
+
+  return updated.count === 1
+    ? { renewed: true, leaseTimestamp: now }
+    : { renewed: false, leaseTimestamp: null };
+}
+
+async function releaseWorkerLease({
+  deliveryRecordId,
+  leaseTimestamp,
+  now = new Date(),
+}) {
+  const updated = await prisma.gitHubWebhookDelivery.updateMany({
+    where: {
+      id: deliveryRecordId,
+      status: 'RECEIVED',
+      updatedAt: leaseTimestamp,
+    },
+    data: {
+      processingStartedAt: null,
+      updatedAt: now,
+    },
+  });
+  return updated.count === 1;
+}
+
+async function markWorkerDeliveryFailed({
+  deliveryRecordId,
+  leaseTimestamp,
+  now = new Date(),
+}) {
+  const updated = await prisma.gitHubWebhookDelivery.updateMany({
+    where: {
+      id: deliveryRecordId,
+      status: 'RECEIVED',
+      updatedAt: leaseTimestamp,
+    },
+    data: {
+      status: 'FAILED',
+      processingStartedAt: null,
+      updatedAt: now,
+    },
+  });
+  return updated.count === 1;
+}
+
+async function removeQueueJobSafely(job) {
+  if (!job || typeof job.remove !== 'function') {
+    return;
+  }
+  try {
+    await job.remove();
+  } catch {
+    // Ignore remove failures for concurrently removed jobs.
+  }
+}
+
+async function enqueueWebhook({
+  rawBody,
+  signatureHeader,
+  deliveryId,
+  event,
+  queue,
+  enqueueGraceMs = ENQUEUE_GRACE_MS,
+}) {
+  const parsed = validateAndParseWebhook({
+    rawBody,
+    signatureHeader,
+    deliveryId,
+    event,
+  });
+
+  if (!queue) {
+    throw new AppError('Webhook queue is temporarily unavailable.', 503);
+  }
+
+  // Check existing record first so active/queued/processed deliveries are handled cleanly.
+  let claim = null;
+  const existing = await prisma.gitHubWebhookDelivery.findUnique({
+    where: { deliveryId: parsed.deliveryId },
+    select: {
+      id: true,
+      event: true,
+      action: true,
+      status: true,
+      queuedAt: true,
+      processingStartedAt: true,
+      updatedAt: true,
+    },
+  });
+
+  if (existing) {
+    if (
+      existing.event !== parsed.event ||
+      (existing.action ?? null) !== (parsed.action ?? null)
+    ) {
+      throw new AppError(
+        'Webhook delivery ID does not match the original event or action.',
+        409
+      );
     }
+
+    if (existing.status === 'PROCESSED') {
+      return {
+        httpStatus: 200,
+        duplicate: true,
+        queued: false,
+        deliveryId: parsed.deliveryId,
+        status: 'PROCESSED',
+      };
+    }
+
+    if (existing.status === 'RECEIVED' && existing.queuedAt !== null) {
+      return {
+        httpStatus: 202,
+        duplicate: true,
+        queued: true,
+        deliveryId: parsed.deliveryId,
+        status: 'RECEIVED',
+      };
+    }
+
+    if (existing.status === 'RECEIVED' && existing.queuedAt === null) {
+      // Scenario A: previous enqueue may have succeeded before queuedAt was persisted.
+      let existingJob;
+      let jobState = null;
+      try {
+        existingJob = await queue.getJob(parsed.deliveryId);
+        jobState = existingJob ? await existingJob.getState() : null;
+      } catch {
+        throw new AppError('Webhook queue is temporarily unavailable.', 503);
+      }
+
+      if (existingJob && ACTIVE_QUEUE_STATES.has(jobState)) {
+        await prisma.gitHubWebhookDelivery.updateMany({
+          where: {
+            id: existing.id,
+            status: 'RECEIVED',
+            queuedAt: null,
+          },
+          data: { queuedAt: new Date() },
+        });
+        return {
+          httpStatus: 202,
+          duplicate: true,
+          queued: true,
+          healed: true,
+          deliveryId: parsed.deliveryId,
+          status: 'RECEIVED',
+        };
+      }
+
+      if (existingJob && jobState === 'completed') {
+        const refreshed = await prisma.gitHubWebhookDelivery.findUnique({
+          where: { id: existing.id },
+          select: { status: true },
+        });
+        if (refreshed?.status === 'PROCESSED') {
+          return {
+            httpStatus: 200,
+            duplicate: true,
+            queued: false,
+            deliveryId: parsed.deliveryId,
+            status: 'PROCESSED',
+          };
+        }
+        await removeQueueJobSafely(existingJob);
+      } else if (existingJob && jobState === 'failed') {
+        await removeQueueJobSafely(existingJob);
+      }
+
+      const graceCutoff = new Date(Date.now() - enqueueGraceMs);
+      const canReclaimNow =
+        jobState === 'failed' ||
+        jobState === 'completed' ||
+        existing.updatedAt <= graceCutoff;
+
+      if (!canReclaimNow) {
+        // Never return 200 for an unqueued delivery whose queue state is not confirmed.
+        throw new AppError('Webhook delivery enqueue is pending retry.', 503);
+      }
+
+      const reclaimTimestamp = new Date();
+      const reclaimed = await prisma.gitHubWebhookDelivery.updateMany({
+        where: {
+          id: existing.id,
+          status: 'RECEIVED',
+          queuedAt: null,
+          updatedAt: existing.updatedAt,
+        },
+        data: {
+          status: 'RECEIVED',
+          action: parsed.action,
+          installationId: parsed.installationId,
+          repositoryId: parsed.repositoryId,
+          processingStartedAt: null,
+          updatedAt: reclaimTimestamp,
+        },
+      });
+      if (reclaimed.count !== 1) {
+        throw new AppError('Webhook delivery enqueue is pending retry.', 503);
+      }
+      claim = {
+        shouldProcess: true,
+        deliveryRecordId: existing.id,
+        leaseTimestamp: reclaimTimestamp,
+      };
+    }
+
+    if (existing.status === 'FAILED') {
+      // Remove any lingering failed BullMQ job before reusing deterministic jobId.
+      try {
+        const failedJob = await queue.getJob(parsed.deliveryId);
+        const failedState = failedJob ? await failedJob.getState() : null;
+        if (failedJob && ACTIVE_QUEUE_STATES.has(failedState)) {
+          return {
+            httpStatus: 202,
+            duplicate: true,
+            queued: true,
+            deliveryId: parsed.deliveryId,
+            status: 'RECEIVED',
+          };
+        }
+        if (failedJob && (failedState === 'failed' || failedState === 'completed')) {
+          await removeQueueJobSafely(failedJob);
+        }
+      } catch {
+        throw new AppError('Webhook queue is temporarily unavailable.', 503);
+      }
+    }
+  }
+
+  if (!claim) {
+    claim = await claimDelivery({
+      deliveryId: parsed.deliveryId,
+      event: parsed.event,
+      action: parsed.action,
+      installationId: parsed.installationId,
+      repositoryId: parsed.repositoryId,
+      receivedLeaseMs: enqueueGraceMs,
+    });
+
+    if (!claim.shouldProcess) {
+      if (claim.duplicateStatus === 'PROCESSED') {
+        return {
+          httpStatus: 200,
+          duplicate: true,
+          queued: false,
+          deliveryId: parsed.deliveryId,
+          status: 'PROCESSED',
+        };
+      }
+      // Never falsely return 200 when a concurrent request has claimed the row without confirming queuedAt.
+      throw new AppError('Webhook delivery enqueue is pending retry.', 503);
+    }
+  }
+
+  try {
+    await queue.add(
+      'github-webhook',
+      {
+        deliveryRecordId: claim.deliveryRecordId,
+        deliveryId: parsed.deliveryId,
+        event: parsed.event,
+        action: parsed.action,
+        payload: parsed.payload,
+      },
+      {
+        jobId: parsed.deliveryId,
+      }
+    );
+  } catch {
+    await prisma.gitHubWebhookDelivery
+      .updateMany({
+        where: {
+          id: claim.deliveryRecordId,
+          status: 'RECEIVED',
+          queuedAt: null,
+          updatedAt: claim.leaseTimestamp,
+        },
+        data: {
+          status: 'FAILED',
+          processingStartedAt: null,
+        },
+      })
+      .catch(() => {});
+    throw new AppError('Webhook queue is temporarily unavailable.', 503);
+  }
+
+  // Only set queuedAt after BullMQ enqueue succeeds.
+  await prisma.gitHubWebhookDelivery.updateMany({
+    where: {
+      id: claim.deliveryRecordId,
+      status: 'RECEIVED',
+      queuedAt: null,
+    },
+    data: { queuedAt: new Date() },
+  });
+
+  return {
+    httpStatus: 202,
+    duplicate: false,
+    queued: true,
+    deliveryId: parsed.deliveryId,
+    status: 'RECEIVED',
+  };
+}
+
+async function processWebhook({
+  rawBody,
+  signatureHeader,
+  deliveryId,
+  event,
+  receivedLeaseMs = STALE_RECEIVED_LEASE_MS,
+}) {
+  const parsed = validateAndParseWebhook({
+    rawBody,
+    signatureHeader,
+    deliveryId,
+    event,
+  });
+
+  // 4. Claim delivery idempotently.
+  const claim = await claimDelivery({
+    deliveryId: parsed.deliveryId,
+    event: parsed.event,
+    action: parsed.action,
+    installationId: parsed.installationId,
+    repositoryId: parsed.repositoryId,
+    receivedLeaseMs,
+  });
+
+  if (!claim.shouldProcess) {
+    return {
+      duplicate: true,
+      deliveryId: parsed.deliveryId,
+      status: claim.duplicateStatus,
+    };
+  }
+
+  // 5. Fence on lease ownership, dispatch event, and mark PROCESSED atomically.
+  try {
+    const outcome = await executeClaimedDelivery({
+      deliveryRecordId: claim.deliveryRecordId,
+      leaseTimestamp: claim.leaseTimestamp,
+      event: parsed.event,
+      action: parsed.action,
+      payload: parsed.payload,
+    });
 
     return {
       duplicate: false,
-      deliveryId: normalizedDeliveryId,
+      deliveryId: parsed.deliveryId,
       status: 'PROCESSED',
       outcome,
     };
@@ -739,8 +1206,20 @@ async function processWebhook({
 
 module.exports = {
   STALE_RECEIVED_LEASE_MS,
+  ENQUEUE_GRACE_MS,
+  QUEUE_MISSING_CHECK_GRACE_MS,
+  LEASE_HEARTBEAT_INTERVAL_MS,
+  ACTIVE_QUEUE_STATES,
   mapWorkflowRunStatus,
   verifyWebhookSignature,
+  validateAndParseWebhook,
   claimDelivery,
+  executeClaimedDelivery,
+  acquireWorkerLease,
+  renewWorkerLease,
+  releaseWorkerLease,
+  markWorkerDeliveryFailed,
+  removeQueueJobSafely,
+  enqueueWebhook,
   processWebhook,
 };

@@ -147,21 +147,24 @@ model GitHubInstallState {
 }
 
 model GitHubWebhookDelivery {
-  id             String                @id @default(uuid()) @db.Uuid
-  deliveryId     String                @unique
-  event          String
-  action         String?
-  installationId BigInt?
-  repositoryId   BigInt?
-  status         WebhookDeliveryStatus @default(RECEIVED)
-  receivedAt     DateTime              @default(now())
-  processedAt    DateTime?
-  updatedAt      DateTime              @updatedAt
+  id                  String                @id @default(uuid()) @db.Uuid
+  deliveryId          String                @unique
+  event               String
+  action              String?
+  installationId      BigInt?
+  repositoryId        BigInt?
+  status              WebhookDeliveryStatus @default(RECEIVED)
+  queuedAt            DateTime?
+  processingStartedAt DateTime?
+  receivedAt          DateTime              @default(now())
+  processedAt         DateTime?
+  updatedAt           DateTime              @updatedAt
 
   @@index([event])
   @@index([installationId])
   @@index([receivedAt])
   @@index([status])
+  @@index([status, updatedAt])
 }
 
 model Project {

@@ -16,6 +16,22 @@ function normalizePrivateKey(rawKey) {
   return rawKey.trim().replace(/\\n/g, '\n');
 }
 
+function parseBooleanEnv(rawValue, defaultValue = false) {
+  if (rawValue === undefined || rawValue === null || String(rawValue).trim() === '') {
+    return defaultValue;
+  }
+  const normalized = String(rawValue).trim().toLowerCase();
+  if (normalized === 'true') {
+    return true;
+  }
+  if (normalized === 'false') {
+    return false;
+  }
+  throw new Error(
+    `Invalid boolean environment variable value "${String(rawValue).trim()}". Expected "true" or "false".`
+  );
+}
+
 function normalizeOrigin(rawOrigin) {
   const trimmed = String(rawOrigin || '').trim().replace(/\/+$/, '');
   try {
@@ -48,6 +64,8 @@ const env = {
   githubAppSlug: (process.env.GITHUB_APP_SLUG || '').trim(),
   githubAppPrivateKey: normalizePrivateKey(process.env.GITHUB_APP_PRIVATE_KEY),
   githubWebhookSecret: (process.env.GITHUB_WEBHOOK_SECRET || '').trim(),
+  redisUrl: (process.env.REDIS_URL || '').trim(),
+  enableWebhookQueue: parseBooleanEnv(process.env.ENABLE_WEBHOOK_QUEUE, false),
   validateDatabaseUrl() {
     if (!this.databaseUrl) {
       throw new Error(
@@ -111,6 +129,23 @@ const env = {
         'GITHUB_WEBHOOK_SECRET environment variable is required for GitHub App integration.'
       );
     }
+  },
+  validateRedisConfig() {
+    if (!this.redisUrl) {
+      throw new Error(
+        'REDIS_URL environment variable is required when Redis features are enabled.'
+      );
+    }
+    let parsed;
+    try {
+      parsed = new URL(this.redisUrl);
+    } catch {
+      throw new Error('REDIS_URL must be a valid Redis connection URI.');
+    }
+    if (parsed.protocol !== 'redis:' && parsed.protocol !== 'rediss:') {
+      throw new Error('REDIS_URL must use redis:// or rediss:// protocol.');
+    }
+    return this.redisUrl;
   },
 };
 
