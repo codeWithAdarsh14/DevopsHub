@@ -176,3 +176,42 @@ Four distinct trust boundaries are kept strictly separate:
   - `removeMember()` calls `publishProjectAccessRevoked()` **after** the DB transaction commits: `in('user:' + targetUserId).socketsLeave('project:' + projectId)` plus `project:access-revoked` to `user:<targetUserId>`, leaving the user connected for other projects and leaving other members unaffected.
   - `dispatchWorkflowRunEvent()` attaches `realtimeEvent` only on actual `created` / `rerun_updated` / `updated` execution mutations (never on ignored, stale, duplicate terminal, or regression-prevented deliveries).
   - `executeClaimedDelivery()` publishes allowlisted `pipeline:execution-updated` strictly **after** commit using `getSocketServer()` or `@socket.io/redis-emitter` (for separate worker processes). No tokens, payloads, secrets, or sensitive user data are broadcast.
+
+---
+
+## 11. Day 11 Stage 2: Applications, Environments & Deployment Schema Evolution
+
+- **Hierarchy (`Application → Environment → Deployment`):**
+  - `Project` owns multiple `Application` records (`@@unique([projectId, slug])`), each owning multiple `Environment` records (`DEVELOPMENT`, `STAGING`, `PRODUCTION`; `@@unique([applicationId, name])`).
+  - `Environment` stores external deployment URLs, health-check URLs, and last-known health metadata (`UNKNOWN | HEALTHY | UNHEALTHY`, status code, timestamp).
+- **Backward Compatibility via Nullable Columns:**
+  - Extended existing `Deployment` strictly with nullable columns (`applicationId`, `environmentId`, `triggeredById`, `rollbackOfId`, `rollbackReason`, `completedAt`) and kept every existing column intact—including the legacy string `environment` field—so pre-existing rows remain valid with `NULL` values.
+- **Foreign-Key Delete Behavior & Audit Preservation:**
+  - Structural ownership (`Application → Project`, `Environment → Application`) uses `ON DELETE CASCADE`.
+  - Historical deployment references (`applicationId`, `environmentId`, `triggeredById`, `rollbackOfId`) use `ON DELETE SET NULL` so deleting an environment, application, or user never destroys deployment history or breaks self-referencing rollback chains.
+- **Additive Migration Safety:**
+  - Generated migration `20261226083543_add_applications_environments_deployments` with `--create-only` first, inspected every SQL statement to verify zero `DROP`/`TRUNCATE`/`DELETE`/rewrite operations, then applied it and verified sync with `prisma migrate status`.
+
+### Day 11 Stage 3: Applications, Environments & SSRF-Safe Health Checks
+
+- **API Architecture & Nested IDOR Prevention (`server/src/modules/applications/`):**
+  - Mounted under `/api/projects/:projectId/applications` using `express.Router({ mergeParams: true })`, reusing `authMiddleware`, `validateRequest`, and `requireProjectRole`.
+  - Every query is parent-scoped (`application: { projectId }`, `environment: { applicationId, application: { projectId } }`); cross-project IDs return `404` without disclosing existence, and `SUPER_ADMIN` never bypasses project membership.
+  - Client input cannot modify `projectId`, `slug` (on PATCH), or health-check result fields (`lastHealthStatus`, `lastHealthCheckedAt`, `lastHealthStatusCode`). Applications and environments are deactivated (`isActive = false`) rather than hard-deleted.
+- **SSRF & DNS Rebinding Protection (`healthCheck.util.js`, zero new dependencies):**
+  - Uses Node built-in `http`/`https`, `dns`, and `net` with no automatic redirect following (`3xx` treated as `UNHEALTHY`), `agent: false` (no proxy/pool reuse), strict `5s` timeout, and `64 KB` response byte limit.
+  - Rejects non-HTTP(S) schemes, embedded URL credentials, `localhost`/`.local`/`.internal`/metadata hostnames, and every blocked IPv4/IPv6 range (loopback, unspecified, RFC1918, CGNAT, link-local/metadata, multicast, reserved, ULA, IPv4-mapped IPv6, NAT64).
+  - Resolves all DNS records (`all: true, verbatim: true`), rejects if *any* record is blocked, and pins the already-validated IP directly via a custom `lookup` callback so no second DNS resolution (rebinding) can occur while preserving TLS SNI and the `Host` header.
+  - Persists only `lastHealthStatus`, `lastHealthCheckedAt`, and `lastHealthStatusCode`—never response bodies, headers, full URLs, or internal IP/DNS error details.
+
+### Day 11 Stage 4: Deployment Management, History & Rollback Tracking
+
+- **Deployment APIs & Legacy Compatibility (`server/src/modules/deployments/`):**
+  - Mounted under `/api/projects/:projectId/deployments` (`POST /` `MEMBER`, `GET /` `VIEWER`, `GET /:deploymentId` `VIEWER`, `PATCH /:deploymentId/status` `MEMBER`, `POST /:deploymentId/rollback` `ADMIN`).
+  - Links optionally to `Application`, `Environment`, and `PipelineExecution` without duplicating CI metadata (`runNumber`, `branch`, `htmlUrl` are joined at read time). Copies `Environment.name` into the legacy `Deployment.environment` string when `environmentId` is supplied, keeping older deployments readable.
+  - Every query is scoped to `:projectId`; `SUPER_ADMIN` never bypasses project membership; forbidden client fields (`projectId`, `triggeredById`, `rollbackOfId`, `status`, `completedAt`) are rejected with `400`.
+- **Transaction-Safe Status Transitions & Atomic Rollback Tracking:**
+  - `PATCH /status` locks the row with `SELECT ... FOR UPDATE`, enforces `PENDING → IN_PROGRESS → SUCCESS | FAILURE` (terminal states immutable), sets `completedAt` on terminal transitions, and sets `deployedAt` on `SUCCESS` if unset.
+  - `POST /:deploymentId/rollback` locks the target `SUCCESS` deployment row `FOR UPDATE`, rejects nested rollbacks, duplicate active (`PENDING`/`IN_PROGRESS`) rollbacks, and already-succeeded rollbacks, and creates a `PENDING` rollback record (`rollbackOfId`) while leaving the original deployment in `SUCCESS`.
+  - Only when the rollback record transitions to `SUCCESS` does the same database transaction lock and atomically update the original deployment to `ROLLED_BACK`; if the rollback transitions to `FAILURE`, the original remains `SUCCESS`.
+  - Every deployment mutation writes a corresponding `AuditLog` record (`DEPLOYMENT_CREATED`, `DEPLOYMENT_STATUS_UPDATED`, `DEPLOYMENT_ROLLBACK_REQUESTED`, `DEPLOYMENT_ROLLBACK_SUCCEEDED`, `DEPLOYMENT_ROLLBACK_FAILED`) in the same transaction.

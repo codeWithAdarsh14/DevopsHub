@@ -46,24 +46,37 @@ enum WebhookDeliveryStatus {
   FAILED
 }
 
+enum EnvironmentType {
+  DEVELOPMENT
+  STAGING
+  PRODUCTION
+}
+
+enum HealthStatus {
+  UNKNOWN
+  HEALTHY
+  UNHEALTHY
+}
+
 model User {
-  id             String               @id @default(uuid()) @db.Uuid
-  email          String               @unique
+  id             String       @id @default(uuid()) @db.Uuid
+  email          String       @unique
   name           String?
   passwordHash   String?
-  role           PlatformRole         @default(USER)
-  githubUserId   BigInt?              @unique
+  role           PlatformRole @default(USER)
+  githubUserId   BigInt?      @unique
   githubUsername String?
   avatarUrl      String?
-  createdAt      DateTime             @default(now())
-  updatedAt      DateTime             @updatedAt
+  createdAt      DateTime     @default(now())
+  updatedAt      DateTime     @updatedAt
 
-  installations       GitHubInstallation[]
-  githubInstallStates GitHubInstallState[]
-  projects            Project[]
-  refreshTokens       RefreshToken[]
-  projectMemberships  ProjectMember[]
-  auditLogs           AuditLog[]
+  installations        GitHubInstallation[]
+  githubInstallStates  GitHubInstallState[]
+  projects             Project[]
+  refreshTokens        RefreshToken[]
+  projectMemberships   ProjectMember[]
+  auditLogs            AuditLog[]
+  triggeredDeployments Deployment[]         @relation("DeploymentTriggeredBy")
 }
 
 model ProjectMember {
@@ -168,23 +181,24 @@ model GitHubWebhookDelivery {
 }
 
 model Project {
-  id             String              @id @default(uuid()) @db.Uuid
-  userId         String              @db.Uuid
-  installationId String?             @db.Uuid
+  id             String    @id @default(uuid()) @db.Uuid
+  userId         String    @db.Uuid
+  installationId String?   @db.Uuid
   name           String
-  githubRepoId   BigInt?             @unique
+  githubRepoId   BigInt?   @unique
   repoFullName   String?
-  defaultBranch  String              @default("main")
+  defaultBranch  String    @default("main")
   isPrivate      Boolean?
   htmlUrl        String?
   syncedAt       DateTime?
-  createdAt      DateTime            @default(now())
-  updatedAt      DateTime            @updatedAt
+  createdAt      DateTime  @default(now())
+  updatedAt      DateTime  @updatedAt
 
   user         User                @relation(fields: [userId], references: [id], onDelete: Cascade)
   installation GitHubInstallation? @relation(fields: [installationId], references: [id], onDelete: SetNull)
   members      ProjectMember[]
   pipelines    Pipeline[]
+  applications Application[]
   deployments  Deployment[]
 
   @@index([userId])
@@ -236,22 +250,74 @@ model PipelineExecution {
   @@index([createdAt])
 }
 
-model Deployment {
-  id          String           @id @default(uuid()) @db.Uuid
-  projectId   String           @db.Uuid
-  executionId String?          @db.Uuid
-  environment String
-  status      DeploymentStatus @default(PENDING)
-  commitSha   String?
-  version     String?
-  deployedAt  DateTime?
-  createdAt   DateTime         @default(now())
-  updatedAt   DateTime         @updatedAt
+model Application {
+  id          String   @id @default(uuid()) @db.Uuid
+  projectId   String   @db.Uuid
+  name        String
+  slug        String
+  description String?
+  isActive    Boolean  @default(true)
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
 
-  project   Project            @relation(fields: [projectId], references: [id], onDelete: Cascade)
-  execution PipelineExecution? @relation(fields: [executionId], references: [id], onDelete: SetNull)
+  project      Project       @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  environments Environment[]
+  deployments  Deployment[]
+
+  @@unique([projectId, slug])
+  @@index([projectId])
+}
+
+model Environment {
+  id                   String          @id @default(uuid()) @db.Uuid
+  applicationId        String          @db.Uuid
+  name                 String
+  type                 EnvironmentType
+  url                  String?
+  healthCheckUrl       String?
+  lastHealthStatus     HealthStatus    @default(UNKNOWN)
+  lastHealthCheckedAt  DateTime?
+  lastHealthStatusCode Int?
+  isActive             Boolean         @default(true)
+  createdAt            DateTime        @default(now())
+  updatedAt            DateTime        @updatedAt
+
+  application Application  @relation(fields: [applicationId], references: [id], onDelete: Cascade)
+  deployments Deployment[]
+
+  @@unique([applicationId, name])
+  @@index([applicationId, type])
+}
+
+model Deployment {
+  id             String           @id @default(uuid()) @db.Uuid
+  projectId      String           @db.Uuid
+  executionId    String?          @db.Uuid
+  applicationId  String?          @db.Uuid
+  environmentId  String?          @db.Uuid
+  triggeredById  String?          @db.Uuid
+  rollbackOfId   String?          @db.Uuid
+  rollbackReason String?
+  environment    String
+  status         DeploymentStatus @default(PENDING)
+  commitSha      String?
+  version        String?
+  deployedAt     DateTime?
+  completedAt    DateTime?
+  createdAt      DateTime         @default(now())
+  updatedAt      DateTime         @updatedAt
+
+  project        Project            @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  execution      PipelineExecution? @relation(fields: [executionId], references: [id], onDelete: SetNull)
+  application    Application?       @relation(fields: [applicationId], references: [id], onDelete: SetNull)
+  environmentRef Environment?       @relation(fields: [environmentId], references: [id], onDelete: SetNull)
+  triggeredBy    User?              @relation("DeploymentTriggeredBy", fields: [triggeredById], references: [id], onDelete: SetNull)
+  rollbackOf     Deployment?        @relation("DeploymentRollback", fields: [rollbackOfId], references: [id], onDelete: SetNull)
+  rollbacks      Deployment[]       @relation("DeploymentRollback")
 
   @@index([projectId])
   @@index([executionId])
   @@index([projectId, environment])
+  @@index([applicationId, environmentId, createdAt])
+  @@index([rollbackOfId])
 }

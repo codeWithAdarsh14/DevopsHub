@@ -15,6 +15,8 @@ const {
 } = require('./project.validation');
 const projectController = require('./project.controller');
 const pipelineRoutes = require('../pipelines/pipeline.routes');
+const applicationRoutes = require('../applications/application.routes');
+const deploymentRoutes = require('../deployments/deployment.routes');
 
 const router = express.Router();
 
@@ -115,5 +117,7 @@ router.delete(
 );
 
 router.use('/:projectId/pipelines', pipelineRoutes);
+router.use('/:projectId/applications', applicationRoutes);
+router.use('/:projectId/deployments', deploymentRoutes);
 
 module.exports = router;
