@@ -58,6 +58,40 @@ enum HealthStatus {
   UNHEALTHY
 }
 
+enum IncidentSeverity {
+  LOW
+  MEDIUM
+  HIGH
+  CRITICAL
+}
+
+enum IncidentStatus {
+  OPEN
+  ACKNOWLEDGED
+  RESOLVED
+}
+
+enum IncidentSource {
+  MANUAL
+  HEALTH_CHECK
+  DEPLOYMENT_FAILURE
+  PIPELINE_FAILURE
+}
+
+enum NotificationType {
+  INCIDENT_OPENED
+  INCIDENT_ACKNOWLEDGED
+  INCIDENT_RESOLVED
+}
+
+enum IncidentEventType {
+  CREATED
+  UPDATED
+  ACKNOWLEDGED
+  RESOLVED
+  AUTOMATICALLY_CREATED
+}
+
 model User {
   id             String       @id @default(uuid()) @db.Uuid
   email          String       @unique
@@ -70,13 +104,18 @@ model User {
   createdAt      DateTime     @default(now())
   updatedAt      DateTime     @updatedAt
 
-  installations        GitHubInstallation[]
-  githubInstallStates  GitHubInstallState[]
-  projects             Project[]
-  refreshTokens        RefreshToken[]
-  projectMemberships   ProjectMember[]
-  auditLogs            AuditLog[]
-  triggeredDeployments Deployment[]         @relation("DeploymentTriggeredBy")
+  installations         GitHubInstallation[]
+  githubInstallStates   GitHubInstallState[]
+  projects              Project[]
+  refreshTokens         RefreshToken[]
+  projectMemberships    ProjectMember[]
+  auditLogs             AuditLog[]
+  triggeredDeployments  Deployment[]         @relation("DeploymentTriggeredBy")
+  createdIncidents      Incident[]           @relation("IncidentCreatedBy")
+  acknowledgedIncidents Incident[]           @relation("IncidentAcknowledgedBy")
+  resolvedIncidents     Incident[]           @relation("IncidentResolvedBy")
+  incidentEvents        IncidentEvent[]      @relation("IncidentEventActor")
+  notifications         Notification[]
 }
 
 model ProjectMember {
@@ -194,12 +233,14 @@ model Project {
   createdAt      DateTime  @default(now())
   updatedAt      DateTime  @updatedAt
 
-  user         User                @relation(fields: [userId], references: [id], onDelete: Cascade)
-  installation GitHubInstallation? @relation(fields: [installationId], references: [id], onDelete: SetNull)
-  members      ProjectMember[]
-  pipelines    Pipeline[]
-  applications Application[]
-  deployments  Deployment[]
+  user          User                @relation(fields: [userId], references: [id], onDelete: Cascade)
+  installation  GitHubInstallation? @relation(fields: [installationId], references: [id], onDelete: SetNull)
+  members       ProjectMember[]
+  pipelines     Pipeline[]
+  applications  Application[]
+  deployments   Deployment[]
+  incidents     Incident[]
+  notifications Notification[]
 
   @@index([userId])
   @@index([installationId])
@@ -243,6 +284,7 @@ model PipelineExecution {
 
   pipeline    Pipeline     @relation(fields: [pipelineId], references: [id], onDelete: Cascade)
   deployments Deployment[]
+  incidents   Incident[]
 
   @@index([pipelineId])
   @@index([pipelineId, createdAt])
@@ -263,6 +305,7 @@ model Application {
   project      Project       @relation(fields: [projectId], references: [id], onDelete: Cascade)
   environments Environment[]
   deployments  Deployment[]
+  incidents    Incident[]
 
   @@unique([projectId, slug])
   @@index([projectId])
@@ -284,6 +327,7 @@ model Environment {
 
   application Application  @relation(fields: [applicationId], references: [id], onDelete: Cascade)
   deployments Deployment[]
+  incidents   Incident[]
 
   @@unique([applicationId, name])
   @@index([applicationId, type])
@@ -314,10 +358,88 @@ model Deployment {
   triggeredBy    User?              @relation("DeploymentTriggeredBy", fields: [triggeredById], references: [id], onDelete: SetNull)
   rollbackOf     Deployment?        @relation("DeploymentRollback", fields: [rollbackOfId], references: [id], onDelete: SetNull)
   rollbacks      Deployment[]       @relation("DeploymentRollback")
+  incidents      Incident[]
 
   @@index([projectId])
   @@index([executionId])
   @@index([projectId, environment])
   @@index([applicationId, environmentId, createdAt])
   @@index([rollbackOfId])
+}
+
+model Incident {
+  id                String           @id @default(uuid()) @db.Uuid
+  projectId         String           @db.Uuid
+  applicationId     String?          @db.Uuid
+  environmentId     String?          @db.Uuid
+  deploymentId      String?          @db.Uuid
+  executionId       String?          @db.Uuid
+  title             String
+  description       String?
+  severity          IncidentSeverity @default(MEDIUM)
+  status            IncidentStatus   @default(OPEN)
+  source            IncidentSource   @default(MANUAL)
+  dedupeKey         String?
+  createdById       String?          @db.Uuid
+  acknowledgedById  String?          @db.Uuid
+  acknowledgedAt    DateTime?
+  resolvedById      String?          @db.Uuid
+  resolvedAt        DateTime?
+  resolutionSummary String?
+  createdAt         DateTime         @default(now())
+  updatedAt         DateTime         @updatedAt
+
+  project        Project            @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  application    Application?       @relation(fields: [applicationId], references: [id], onDelete: SetNull)
+  environment    Environment?       @relation(fields: [environmentId], references: [id], onDelete: SetNull)
+  deployment     Deployment?        @relation(fields: [deploymentId], references: [id], onDelete: SetNull)
+  execution      PipelineExecution? @relation(fields: [executionId], references: [id], onDelete: SetNull)
+  createdBy      User?              @relation("IncidentCreatedBy", fields: [createdById], references: [id], onDelete: SetNull)
+  acknowledgedBy User?              @relation("IncidentAcknowledgedBy", fields: [acknowledgedById], references: [id], onDelete: SetNull)
+  resolvedBy     User?              @relation("IncidentResolvedBy", fields: [resolvedById], references: [id], onDelete: SetNull)
+  events         IncidentEvent[]
+  notifications  Notification[]
+
+  @@index([projectId, status, createdAt])
+  @@index([applicationId])
+  @@index([environmentId])
+  @@index([deploymentId])
+  @@index([executionId])
+  @@index([dedupeKey, status])
+}
+
+model IncidentEvent {
+  id         String            @id @default(uuid()) @db.Uuid
+  incidentId String            @db.Uuid
+  actorId    String?           @db.Uuid
+  type       IncidentEventType
+  message    String?
+  metadata   Json?
+  createdAt  DateTime          @default(now())
+
+  incident Incident @relation(fields: [incidentId], references: [id], onDelete: Cascade)
+  actor    User?    @relation("IncidentEventActor", fields: [actorId], references: [id], onDelete: SetNull)
+
+  @@index([incidentId, createdAt])
+  @@index([actorId])
+}
+
+model Notification {
+  id         String           @id @default(uuid()) @db.Uuid
+  userId     String           @db.Uuid
+  projectId  String?          @db.Uuid
+  incidentId String?          @db.Uuid
+  type       NotificationType
+  title      String
+  message    String
+  readAt     DateTime?
+  createdAt  DateTime         @default(now())
+
+  user     User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  project  Project?  @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  incident Incident? @relation(fields: [incidentId], references: [id], onDelete: SetNull)
+
+  @@index([userId, readAt, createdAt])
+  @@index([projectId])
+  @@index([incidentId])
 }

@@ -1,6 +1,10 @@
 const { prisma } = require('../../config/prisma');
 const AppError = require('../../utils/appError');
 const { logAuditEvent } = require('../admin/audit.service');
+const {
+  ensureAutoIncidentInTx,
+  emitIncidentAndNotifications,
+} = require('../incidents/incident.service');
 
 const ALLOWED_TRANSITIONS = {
   PENDING: new Set(['IN_PROGRESS']),
@@ -238,12 +242,14 @@ async function updateDeploymentStatus(
   projectId,
   deploymentId,
   actorUserId,
-  nextStatus
+  nextStatus,
+  realtimeOptions = {}
 ) {
-  return prisma.$transaction(
+  const { deployment, autoIncidentResult } = await prisma.$transaction(
     async (tx) => {
       const lockedRows = await tx.$queryRaw`
-        SELECT "id", "projectId", "status", "deployedAt", "completedAt", "rollbackOfId"
+        SELECT "id", "projectId", "applicationId", "environmentId", "environment",
+               "status", "deployedAt", "completedAt", "rollbackOfId"
         FROM "Deployment"
         WHERE "id" = ${deploymentId}::uuid AND "projectId" = ${projectId}::uuid
         FOR UPDATE
@@ -351,6 +357,23 @@ async function updateDeploymentStatus(
         }
       }
 
+      let incidentResult = null;
+      if (nextStatus === 'FAILURE') {
+        incidentResult = await ensureAutoIncidentInTx(tx, {
+          projectId,
+          applicationId: current.applicationId,
+          environmentId: current.environmentId,
+          deploymentId: current.id,
+          source: 'DEPLOYMENT_FAILURE',
+          severity: 'HIGH',
+          title: `Deployment failed on "${current.environment}"`,
+          description: current.rollbackOfId
+            ? 'Rollback deployment transitioned to FAILURE.'
+            : 'Deployment transitioned to FAILURE.',
+          dedupeKey: `dep:${current.id}:failed`,
+        });
+      }
+
       await logAuditEvent(
         {
           actorId: actorUserId,
@@ -367,13 +390,27 @@ async function updateDeploymentStatus(
         tx
       );
 
-      return tx.deployment.findUnique({
+      const full = await tx.deployment.findUnique({
         where: { id: current.id },
         select: DEPLOYMENT_SELECT,
       });
+      return { deployment: full, autoIncidentResult: incidentResult };
     },
     { maxWait: 10000, timeout: 15000 }
   );
+
+  if (autoIncidentResult?.created) {
+    await emitIncidentAndNotifications({
+      projectId,
+      eventName: 'incident:created',
+      incident: autoIncidentResult.incident,
+      notifications: autoIncidentResult.notifications,
+      io: realtimeOptions.io,
+      emitter: realtimeOptions.emitter,
+    });
+  }
+
+  return deployment;
 }
 
 async function createRollbackRequest(

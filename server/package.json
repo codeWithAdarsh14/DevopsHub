@@ -19,6 +19,8 @@
     "test:realtime": "node scripts/test-realtime.js",
     "test:applications": "node scripts/test-applications.js",
     "test:deployments": "node scripts/test-deployments.js",
+    "test:incidents": "node scripts/test-incidents.js",
+    "test:notifications": "node scripts/test-notifications-auto-incidents.js",
     "worker:webhooks": "node worker/webhook.worker.js",
     "prisma:generate": "prisma generate",
     "prisma:migrate": "prisma migrate dev",

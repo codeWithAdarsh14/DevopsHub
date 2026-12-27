@@ -1,6 +1,10 @@
 const { prisma } = require('../../config/prisma');
 const AppError = require('../../utils/appError');
 const { performSafeHealthCheck } = require('./healthCheck.util');
+const {
+  ensureAutoIncidentInTx,
+  emitIncidentAndNotifications,
+} = require('../incidents/incident.service');
 
 const APPLICATION_SELECT = {
   id: true,
@@ -262,6 +266,58 @@ async function runEnvironmentHealthCheck(
     },
     select: ENVIRONMENT_SELECT,
   });
+
+  // Best-effort automatic incident creation on UNHEALTHY health check.
+  // Healthy checks must NEVER auto-resolve incidents.
+  if (updated.lastHealthStatus === 'UNHEALTHY') {
+    try {
+      const autoResult = await prisma.$transaction(
+        async (tx) => {
+          // Serialize concurrent health checks for this environment row.
+          const lockedEnvs = await tx.$queryRaw`
+            SELECT "id", "name", "applicationId"
+            FROM "Environment"
+            WHERE "id" = ${updated.id}::uuid
+            FOR UPDATE
+          `;
+          const lockedEnv = lockedEnvs?.[0];
+          if (!lockedEnv) {
+            return null;
+          }
+
+          const statusDetail =
+            updated.lastHealthStatusCode !== null
+              ? `HTTP status ${updated.lastHealthStatusCode}`
+              : 'endpoint unreachable or timed out';
+
+          return ensureAutoIncidentInTx(tx, {
+            projectId,
+            applicationId: lockedEnv.applicationId,
+            environmentId: lockedEnv.id,
+            source: 'HEALTH_CHECK',
+            severity: 'HIGH',
+            title: `Environment "${lockedEnv.name}" is unhealthy`,
+            description: `Automated health check reported UNHEALTHY (${statusDetail}).`,
+            dedupeKey: `env:${lockedEnv.id}:unhealthy`,
+          });
+        },
+        { maxWait: 10000, timeout: 15000 }
+      );
+
+      if (autoResult?.created) {
+        await emitIncidentAndNotifications({
+          projectId,
+          eventName: 'incident:created',
+          incident: autoResult.incident,
+          notifications: autoResult.notifications,
+        });
+      }
+    } catch (err) {
+      console.error(
+        `[incidents] Failed to record health-check incident: ${err?.message || 'Unknown error'}`
+      );
+    }
+  }
 
   return {
     environmentId: updated.id,

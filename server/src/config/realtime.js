@@ -119,10 +119,126 @@ async function publishExecutionUpdated({
   }
 }
 
+/**
+ * Build an allowlisted, safe payload for incident:* events.
+ * Never includes internal IPs, DNS details, health-check URLs, or sensitive user fields.
+ */
+function buildIncidentEventPayload({ projectId, incident }) {
+  return {
+    projectId: String(projectId),
+    incidentId: String(incident.id || incident.incidentId),
+    title: incident.title,
+    severity: incident.severity,
+    status: incident.status,
+    source: incident.source,
+    applicationId: incident.applicationId ?? null,
+    environmentId: incident.environmentId ?? null,
+    deploymentId: incident.deploymentId ?? null,
+    executionId: incident.executionId ?? null,
+    acknowledgedAt:
+      incident.acknowledgedAt instanceof Date
+        ? incident.acknowledgedAt.toISOString()
+        : incident.acknowledgedAt ?? null,
+    resolvedAt:
+      incident.resolvedAt instanceof Date
+        ? incident.resolvedAt.toISOString()
+        : incident.resolvedAt ?? null,
+    updatedAt:
+      incident.updatedAt instanceof Date
+        ? incident.updatedAt.toISOString()
+        : incident.updatedAt ?? null,
+  };
+}
+
+function buildNotificationPayload(notification) {
+  return {
+    id: String(notification.id),
+    projectId: notification.projectId ?? null,
+    incidentId: notification.incidentId ?? null,
+    type: notification.type,
+    title: notification.title,
+    message: notification.message,
+    readAt:
+      notification.readAt instanceof Date
+        ? notification.readAt.toISOString()
+        : notification.readAt ?? null,
+    createdAt:
+      notification.createdAt instanceof Date
+        ? notification.createdAt.toISOString()
+        : notification.createdAt ?? null,
+  };
+}
+
+async function publishIncidentEvent({
+  projectId,
+  eventName,
+  incident,
+  io,
+  emitter,
+} = {}) {
+  const broadcaster = resolveBroadcaster({ io, emitter });
+  if (!broadcaster || !projectId || !eventName || !incident) {
+    return false;
+  }
+
+  const payload = buildIncidentEventPayload({ projectId, incident });
+  try {
+    broadcaster.to(getProjectRoom(projectId)).emit(eventName, payload);
+    return true;
+  } catch (err) {
+    console.error(
+      `[realtime] Failed to publish ${eventName}: ${err?.message || 'Unknown error'}`
+    );
+    return false;
+  }
+}
+
+async function publishNotificationCreated({ notification, io, emitter } = {}) {
+  const broadcaster = resolveBroadcaster({ io, emitter });
+  if (!broadcaster || !notification?.userId) {
+    return false;
+  }
+
+  const payload = buildNotificationPayload(notification);
+  try {
+    broadcaster
+      .to(getUserRoom(notification.userId))
+      .emit('notification:created', payload);
+    return true;
+  } catch (err) {
+    console.error(
+      `[realtime] Failed to publish notification:created: ${err?.message || 'Unknown error'}`
+    );
+    return false;
+  }
+}
+
+async function publishNotificationRead({ userId, payload, io, emitter } = {}) {
+  const broadcaster = resolveBroadcaster({ io, emitter });
+  if (!broadcaster || !userId) {
+    return false;
+  }
+
+  try {
+    broadcaster.to(getUserRoom(userId)).emit('notification:read', payload);
+    return true;
+  } catch (err) {
+    console.error(
+      `[realtime] Failed to publish notification:read: ${err?.message || 'Unknown error'}`
+    );
+    return false;
+  }
+}
+
 module.exports = {
   getUserRoom,
   getProjectRoom,
   buildExecutionUpdatedPayload,
+  buildIncidentEventPayload,
+  buildNotificationPayload,
   publishProjectAccessRevoked,
   publishExecutionUpdated,
+  publishIncidentEvent,
+  publishNotificationCreated,
+  publishNotificationRead,
 };

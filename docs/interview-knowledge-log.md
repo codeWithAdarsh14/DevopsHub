@@ -215,3 +215,53 @@ Four distinct trust boundaries are kept strictly separate:
   - `POST /:deploymentId/rollback` locks the target `SUCCESS` deployment row `FOR UPDATE`, rejects nested rollbacks, duplicate active (`PENDING`/`IN_PROGRESS`) rollbacks, and already-succeeded rollbacks, and creates a `PENDING` rollback record (`rollbackOfId`) while leaving the original deployment in `SUCCESS`.
   - Only when the rollback record transitions to `SUCCESS` does the same database transaction lock and atomically update the original deployment to `ROLLED_BACK`; if the rollback transitions to `FAILURE`, the original remains `SUCCESS`.
   - Every deployment mutation writes a corresponding `AuditLog` record (`DEPLOYMENT_CREATED`, `DEPLOYMENT_STATUS_UPDATED`, `DEPLOYMENT_ROLLBACK_REQUESTED`, `DEPLOYMENT_ROLLBACK_SUCCEEDED`, `DEPLOYMENT_ROLLBACK_FAILED`) in the same transaction.
+
+---
+
+## 12. Day 12: Monitoring, Incidents & Observability
+
+### Day 12 Stage 3: Incident Management & Observability Summary APIs
+
+- **Incident Module (`server/src/modules/incidents/`):**
+  - Mounted under `/api/projects/:projectId/incidents` (`POST /` `MEMBER`, `GET /` `VIEWER`, `GET /:incidentId` `VIEWER`, `PATCH /:incidentId` `MEMBER`, `POST /:incidentId/acknowledge` `MEMBER`, `POST /:incidentId/resolve` `MEMBER`).
+  - Manual incidents default to `source: MANUAL` and `status: OPEN`; client-supplied `status`, `source`, `dedupeKey`, actor IDs, and timestamps are rejected with `400`.
+  - Every optional linked resource (`applicationId`, `environmentId`, `deploymentId`, `executionId`) is verified to belong to `:projectId` (`404` otherwise); `SUPER_ADMIN` never bypasses project membership.
+- **Lifecycle, Concurrency & Transactional Consistency:**
+  - `UPDATE`, `ACKNOWLEDGE` (`OPEN → ACKNOWLEDGED`), and `RESOLVE` (`OPEN | ACKNOWLEDGED → RESOLVED`) lock the row with `SELECT ... FOR UPDATE` inside `prisma.$transaction`, verify state, and apply a conditional `updateMany` matching the locked status (`409` on invalid/concurrent transitions). `RESOLVED` is terminal.
+  - Every incident mutation atomically writes both a chronological `IncidentEvent` (`CREATED`, `UPDATED`, `ACKNOWLEDGED`, `RESOLVED`) and an `AuditLog` entry (`INCIDENT_CREATED`, `INCIDENT_UPDATED`, `INCIDENT_ACKNOWLEDGED`, `INCIDENT_RESOLVED`) in the same transaction.
+- **Observability Summary (`GET /api/projects/:projectId/observability/summary`):**
+  - Uses Prisma `groupBy` database aggregation (no full-table reads) scoped strictly to `:projectId`, returning active `OPEN`/`ACKNOWLEDGED` incident counts by severity, `Environment` health status counts, and `recentDeployments`/`recentExecutions` status counts over a documented 7-day window (`window.days = 7`).
+
+### Day 12 Stage 4: Automatic Incidents, In-App Notifications & Realtime Events
+
+- **Automatic Incident Triggers & Row-Locked Deduplication (`ensureAutoIncidentInTx`):**
+  - Because `[dedupeKey, status]` is a non-unique index, deduplication serializes on the monitored resource row (`SELECT ... FOR UPDATE` on `Environment`, `Deployment`, or `PipelineExecution`) before checking for an existing `OPEN` / `ACKNOWLEDGED` incident. Historical `RESOLVED` incidents are never reopened.
+  - **Health checks (`HEALTH_CHECK`):** Runs best-effort *after* the external HTTP check finishes and `UNHEALTHY` is persisted (`dedupeKey = env:<envId>:unhealthy`). Healthy checks never auto-resolve incidents.
+  - **Deployments (`DEPLOYMENT_FAILURE`):** Runs inside `updateDeploymentStatus()` when transitioning to `FAILURE` (`dedupeKey = dep:<deploymentId>:failed`).
+  - **Pipeline executions (`PIPELINE_FAILURE`):** Runs inside `dispatchWorkflowRunEvent()` strictly when `incomingStatus === 'FAILURE'` and the row actually changed (ignoring duplicate/stale/non-terminal webhook deliveries); preserves lock order `GitHubWebhookDelivery → Project → GitHubInstallation → PipelineExecution → Incident` (`dedupeKey = exec:<execId>:attempt:<runAttempt>:failed`).
+- **Database-Backed In-App Notifications (`/api/notifications`):**
+  - `GET /`, `GET /unread-count`, `PATCH /:notificationId/read`, `POST /read-all` — all strictly scoped to `req.user.id`.
+  - Created transactionally for active `ProjectMember` rows on incident open/ack/resolve; manual actions exclude `actorUserId`, while automated incidents notify all members with `actorId: null`.
+- **Realtime Events (`server/src/config/realtime.js`):**
+  - Allowlisted project-scoped events (`incident:created`, `incident:updated`, `incident:acknowledged`, `incident:resolved` → `project:<projectId>`) and user-scoped notification events (`notification:created`, `notification:read` → `user:<userId>`) emitted strictly **after** DB commit via Socket.IO or `@socket.io/redis-emitter` (best-effort; never roll back committed DB state).
+
+### Known Limitations (Day 12 MVP)
+
+1. **No scheduled uptime monitoring:** Environment health checks currently run on demand via `POST /api/projects/:projectId/applications/:applicationId/environments/:environmentId/health-check`. There is no continuous or scheduled monitoring scheduler yet.
+2. **Pipeline incident deduplication is attempt-level:** The dedupe key (`exec:<executionId>:attempt:<runAttempt>:failed`) scopes deduplication to each GitHub workflow run attempt. A failed rerun (`runAttempt = 2`) can create another active incident even if an earlier incident for the same `PipelineExecution` remains `OPEN` or `ACKNOWLEDGED`. This is intentional so each distinct failed attempt retains its own lifecycle and audit trail while duplicate webhooks for the same attempt remain deduplicated.
+3. **In-app notifications only:** Notifications are persisted in PostgreSQL and delivered in real time over Socket.IO. External providers (email, Slack) are not implemented.
+
+### Day 12 Interview Questions & Answers
+
+1. **How does the incident lifecycle work and why is `RESOLVED` terminal?**
+   - Incidents move `OPEN → ACKNOWLEDGED → RESOLVED`, or directly `OPEN → RESOLVED` for fast triage. Every mutation acquires `SELECT ... FOR UPDATE`, checks current state, and performs a conditional `updateMany` matching the locked status (`409` on invalid or concurrent transitions). Making `RESOLVED` terminal preserves an immutable post-incident record; recurring failures open a new incident rather than rewriting history.
+2. **Why can't you rely on a non-unique `[dedupeKey, status]` index for automatic incident deduplication?**
+   - A non-unique index only speeds up lookups—it does not prevent two concurrent transactions from both seeing "no active incident" and inserting duplicates. DevOpsHub serializes concurrent checks by locking the monitored parent row (`Environment`, `Deployment`, or `PipelineExecution`) with `SELECT ... FOR UPDATE` inside the transaction before checking for an `OPEN`/`ACKNOWLEDGED` incident.
+3. **How are `Incident`, `IncidentEvent`, `AuditLog`, and `Notification` kept consistent?**
+   - All four writes execute inside the same `prisma.$transaction`. If any write fails, PostgreSQL rolls back the entire mutation so no partial timeline events, audit logs, or notifications are orphaned. Socket.IO broadcasts happen strictly *after* commit so a transient realtime error never rolls back committed database state.
+4. **How does Socket.IO isolate project updates from private notifications?**
+   - Authenticated sockets auto-join `user:<userId>` and can only join `project:<projectId>` after a live `ProjectMember` check (`SUPER_ADMIN` does not bypass membership). Incident updates (`incident:*`) emit allowlisted fields to `project:<projectId>`, while private notifications (`notification:created`, `notification:read`) emit strictly to `user:<userId>`. Separate worker processes publish through `@socket.io/redis-emitter`.
+5. **How does the observability summary stay efficient as history grows?**
+   - `GET /api/projects/:projectId/observability/summary` runs four parallel Prisma `groupBy` aggregations scoped strictly to `:projectId` instead of loading rows into memory. Active incidents exclude `RESOLVED`, and `recentDeployments`/`recentExecutions` are bounded by a documented 7-day window (`createdAt >= windowStart`).
+6. **What are the current limitations and natural future improvements?**
+   - Health checks are on-demand (future: BullMQ repeatable uptime checks), notifications are in-app only (future: email/Slack adapters), and pipeline dedupe is per run attempt (intentional for per-attempt audit history, though execution-level grouping could be added as a view or option).

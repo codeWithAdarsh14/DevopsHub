@@ -3,6 +3,10 @@ const env = require('../../config/env');
 const { prisma } = require('../../config/prisma');
 const { invalidateInstallationToken } = require('../../config/github');
 const { publishExecutionUpdated } = require('../../config/realtime');
+const {
+  ensureAutoIncidentInTx,
+  emitIncidentAndNotifications,
+} = require('../incidents/incident.service');
 const AppError = require('../../utils/appError');
 const { parsePositiveIntString } = require('./github.validation');
 
@@ -517,6 +521,20 @@ async function dispatchWorkflowRunEvent(action, payload, tx) {
   `;
 
   if (insertedRows && insertedRows.length === 1) {
+    let autoIncidentResult = null;
+    if (incomingStatus === 'FAILURE') {
+      autoIncidentResult = await ensureAutoIncidentInTx(tx, {
+        projectId: lockedProject.id,
+        executionId: insertedRows[0].id,
+        source: 'PIPELINE_FAILURE',
+        severity: 'HIGH',
+        title: `Pipeline execution failed (run #${runNumber ?? insertedRows[0].id.slice(0, 8)})`,
+        description: rawConclusion
+          ? `GitHub Actions workflow completed with conclusion "${rawConclusion}".`
+          : 'GitHub Actions workflow execution failed.',
+        dedupeKey: `exec:${insertedRows[0].id}:attempt:${runAttempt}:failed`,
+      });
+    }
     return {
       handled: true,
       action,
@@ -527,6 +545,7 @@ async function dispatchWorkflowRunEvent(action, payload, tx) {
         projectId: lockedProject.id,
         execution: insertedRows[0],
       },
+      autoIncidentResult,
     };
   }
 
@@ -578,6 +597,20 @@ async function dispatchWorkflowRunEvent(action, payload, tx) {
         updatedAt: true,
       },
     });
+    let autoIncidentResult = null;
+    if (incomingStatus === 'FAILURE') {
+      autoIncidentResult = await ensureAutoIncidentInTx(tx, {
+        projectId: lockedProject.id,
+        executionId: updatedExec.id,
+        source: 'PIPELINE_FAILURE',
+        severity: 'HIGH',
+        title: `Pipeline execution failed (run #${runNumber ?? updatedExec.id.slice(0, 8)}, attempt ${runAttempt})`,
+        description: rawConclusion
+          ? `GitHub Actions workflow rerun completed with conclusion "${rawConclusion}".`
+          : 'GitHub Actions workflow rerun failed.',
+        dedupeKey: `exec:${updatedExec.id}:attempt:${runAttempt}:failed`,
+      });
+    }
     return {
       handled: true,
       action,
@@ -588,6 +621,7 @@ async function dispatchWorkflowRunEvent(action, payload, tx) {
         projectId: lockedProject.id,
         execution: updatedExec,
       },
+      autoIncidentResult,
     };
   }
 
@@ -643,6 +677,21 @@ async function dispatchWorkflowRunEvent(action, payload, tx) {
     },
   });
 
+  let autoIncidentResult = null;
+  if (incomingStatus === 'FAILURE') {
+    autoIncidentResult = await ensureAutoIncidentInTx(tx, {
+      projectId: lockedProject.id,
+      executionId: updatedExec.id,
+      source: 'PIPELINE_FAILURE',
+      severity: 'HIGH',
+      title: `Pipeline execution failed (run #${runNumber ?? updatedExec.id.slice(0, 8)}, attempt ${runAttempt})`,
+      description: rawConclusion
+        ? `GitHub Actions workflow completed with conclusion "${rawConclusion}".`
+        : 'GitHub Actions workflow execution failed.',
+      dedupeKey: `exec:${updatedExec.id}:attempt:${runAttempt}:failed`,
+    });
+  }
+
   return {
     handled: true,
     action,
@@ -653,6 +702,7 @@ async function dispatchWorkflowRunEvent(action, payload, tx) {
       projectId: lockedProject.id,
       execution: updatedExec,
     },
+    autoIncidentResult,
   };
 }
 
@@ -706,8 +756,8 @@ async function executeClaimedDelivery({
   payload,
   publishExecutionUpdatedFn = publishExecutionUpdated,
 }) {
-  // Lock order: GitHubWebhookDelivery -> Project -> GitHubInstallation -> PipelineExecution
-  const { outcome, invalidateInstallationId, realtimeEvent } =
+  // Lock order: GitHubWebhookDelivery -> Project -> GitHubInstallation -> PipelineExecution -> Incident
+  const { outcome, invalidateInstallationId, realtimeEvent, autoIncidentResult } =
     await prisma.$transaction(
       async (tx) => {
         // Acquire row lock and verify this worker still owns the active lease.
@@ -753,12 +803,14 @@ async function executeClaimedDelivery({
         const {
           invalidateInstallationId: invId,
           realtimeEvent: rtEvent,
+          autoIncidentResult: incRes,
           ...cleanOutcome
         } = dispatchResult;
         return {
           outcome: cleanOutcome,
           invalidateInstallationId: invId,
           realtimeEvent: rtEvent || null,
+          autoIncidentResult: incRes || null,
         };
       },
       { maxWait: 10000, timeout: 15000 }
@@ -771,6 +823,15 @@ async function executeClaimedDelivery({
   // Publish real-time execution update strictly AFTER transaction commit.
   if (realtimeEvent && typeof publishExecutionUpdatedFn === 'function') {
     await publishExecutionUpdatedFn(realtimeEvent);
+  }
+
+  if (autoIncidentResult?.created) {
+    await emitIncidentAndNotifications({
+      projectId: autoIncidentResult.incident.projectId,
+      eventName: 'incident:created',
+      incident: autoIncidentResult.incident,
+      notifications: autoIncidentResult.notifications,
+    });
   }
 
   return outcome;
