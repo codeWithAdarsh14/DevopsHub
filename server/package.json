@@ -21,6 +21,8 @@
     "test:deployments": "node scripts/test-deployments.js",
     "test:incidents": "node scripts/test-incidents.js",
     "test:notifications": "node scripts/test-notifications-auto-incidents.js",
+    "test:hardening": "node scripts/test-backend-hardening.js",
+    "test:auth": "node scripts/test-auth.js",
     "worker:webhooks": "node worker/webhook.worker.js",
     "prisma:generate": "prisma generate",
     "prisma:migrate": "prisma migrate dev",

@@ -132,7 +132,7 @@ async function updateUserPlatformRole(actorId, targetUserId, nextRole) {
     );
 
     return updated;
-  });
+  }, { maxWait: 10000, timeout: 15000 });
 }
 
 module.exports = {

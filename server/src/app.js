@@ -10,6 +10,14 @@ const errorHandler = require('./middleware/errorHandler');
 
 const app = express();
 
+// Minimal baseline HTTP security headers (no CSP until frontend requirements are finalized).
+app.use((req, res, next) => {
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('X-Frame-Options', 'DENY');
+  res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+  next();
+});
+
 // Trust proxy is intentionally disabled by default so clients cannot spoof X-Forwarded-For.
 // Enable explicitly in production only when behind a known, trusted reverse proxy.
 app.set('trust proxy', false);

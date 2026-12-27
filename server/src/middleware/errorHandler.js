@@ -15,6 +15,10 @@ const PRISMA_ERROR_MAP = {
     statusCode: 409,
     message: 'Operation failed due to a related record conflict.',
   },
+  P2028: {
+    statusCode: 503,
+    message: 'Database transaction timed out. Please retry.',
+  },
 };
 
 function mapError(err) {
@@ -23,6 +27,14 @@ function mapError(err) {
       statusCode: err.statusCode,
       message: err.message,
       errors: err.errors,
+    };
+  }
+
+  if (err && err.name === 'PrismaClientInitializationError') {
+    return {
+      statusCode: 503,
+      message: 'Database is temporarily unavailable. Please retry.',
+      errors: null,
     };
   }
 
@@ -73,3 +85,4 @@ function errorHandler(err, req, res, next) {
 }
 
 module.exports = errorHandler;
+module.exports.mapError = mapError;

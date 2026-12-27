@@ -294,7 +294,7 @@ async function removeMember(projectId, memberId, actorRole, realtimeOptions = {}
     });
 
     return { memberId: target.id, userId: target.userId };
-  });
+  }, { maxWait: 10000, timeout: 15000 });
 
   // Evict only the removed user's sockets AFTER the transaction commits.
   const publishFn =
@@ -385,7 +385,7 @@ async function transferOwnership(projectId, currentOwnerUserId, newOwnerUserId) 
         updatedAt: true,
       },
     });
-  });
+  }, { maxWait: 10000, timeout: 15000 });
 }
 
 async function linkProjectRepository(

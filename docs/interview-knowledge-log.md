@@ -265,3 +265,35 @@ Four distinct trust boundaries are kept strictly separate:
    - `GET /api/projects/:projectId/observability/summary` runs four parallel Prisma `groupBy` aggregations scoped strictly to `:projectId` instead of loading rows into memory. Active incidents exclude `RESOLVED`, and `recentDeployments`/`recentExecutions` are bounded by a documented 7-day window (`createdAt >= windowStart`).
 6. **What are the current limitations and natural future improvements?**
    - Health checks are on-demand (future: BullMQ repeatable uptime checks), notifications are in-app only (future: email/Slack adapters), and pipeline dedupe is per run attempt (intentional for per-attempt audit history, though execution-level grouping could be added as a view or option).
+
+---
+
+## 13. Day 13: Backend Integration, Reliability & Security Hardening
+
+- **Interactive Transaction Timeout Alignment (`project.service.js`, `admin.service.js`):**
+  - Updated `removeMember()`, `transferOwnership()`, and `updateUserPlatformRole()` to pass `{ maxWait: 10000, timeout: 15000 }`, matching `deployment`, `incident`, and `webhook` services.
+  - Prevents spurious `P2028` failures when row-locked concurrent transactions run across remote Neon PostgreSQL latency (`5.2s–8.0s` previously exceeded Prisma's default `5000ms` timeout).
+- **Transient Database Error Mapping (`errorHandler.js`):**
+  - Mapped Prisma `P2028` (expired interactive transaction) and `PrismaClientInitializationError` (database unreachable/initializing) to **`503 Service Unavailable`** with safe generic messages (never leaking DB URIs, credentials, or stack traces).
+  - Genuine client/constraint errors (`P2002`/`P2003` → `409`, `P2025` → `404`, `SyntaxError` → `400`, `AppError`) retain their exact status codes.
+- **Minimal HTTP Security Headers (`app.js`, zero new dependencies):**
+  - Added lightweight middleware setting `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, and `Referrer-Policy: strict-origin-when-cross-origin` on normal and error responses.
+  - Deferred `Content-Security-Policy` until Day 14 frontend requirements are finalized so it does not break legitimate frontend assets.
+- **Regression Coverage Additions (`server/scripts/`):**
+  - `test-backend-hardening.js` (`test:hardening`): verifies error mappings without secret leaks, transaction timeout options on all 3 services, security headers on `200`/`404`, and CORS preservation.
+  - `test-auth.js` (`test:auth`): verifies full HTTP lifecycle (`register → login → /me → CSRF checks → refresh rotation & reuse rejection → logout & revoked reuse rejection`).
+  - `test-incidents.js` (`PASS 5`): adds `VIEWER` `403` checks on `PATCH`/ack/resolve, concurrent ack-vs-resolve consistency, empty-project observability zero counts, and 8-day-old record exclusion from the 7-day window.
+  - `test-notifications-auto-incidents.js` (`PASS 3`): verifies failed pipeline rerun (`runAttempt = 2`) creates a distinct attempt-level incident without altering attempt `1`.
+- **Frontend-Ready API Reference (`docs/api-reference.md`):**
+  - Documents every implemented REST endpoint, RBAC requirement, pagination/error envelope, auth/CSRF flow, security header, and Socket.IO event contract.
+- **Explicitly Deferred (Not Implemented in Day 13):**
+  - Structured JSON logging / `X-Request-Id`, Redis-backed rate limiting store, live Redis/BullMQ smoke test, scheduled uptime monitoring, email/Slack notifications, and `npm audit` transitive dependency triage.
+
+### Day 13 Interview Questions & Answers
+
+1. **Why map `P2028` and `PrismaClientInitializationError` to `503` instead of leaving them as `500`?**
+   - `500` signals an unexpected server bug; `503 Service Unavailable` accurately signals a transient database/infrastructure condition that clients and retry policies can safely retry—while hiding internal DB connection details.
+2. **Why add `X-Content-Type-Options`, `X-Frame-Options`, and `Referrer-Policy` without a CSP yet?**
+   - Those three headers immediately mitigate MIME-sniffing, clickjacking, and referrer leakage with zero frontend breakage risk. A strict CSP depends on the final frontend asset/origin strategy (Day 14+).
+3. **Why keep `test:auth` focused on HTTP cookie rotation and CSRF?**
+   - Refresh-token auth combines cookies, rotation, DB hashing, and Origin/Referer CSRF checks; testing the full HTTP flow end-to-end catches contract regressions that isolated unit tests miss.

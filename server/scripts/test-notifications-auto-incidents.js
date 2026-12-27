@@ -236,7 +236,46 @@ async function run() {
       where: { projectId: p1.id, source: 'PIPELINE_FAILURE' },
     });
     assert.strictEqual(pipeIncidents.length, 1);
-    console.log('PASS 3: Pipeline terminal FAILURE creates single auto-incident; duplicate webhook ignored');
+
+    // Failed rerun (runAttempt = 2) intentionally creates a separate attempt-level incident
+    // without modifying the attempt-1 incident.
+    const delivRerun = `${TAG}-wf-rerun-2`;
+    deliveryIds.push(delivRerun);
+    const wfRerunPayload = Buffer.from(
+      JSON.stringify({
+        action: 'completed',
+        installation: { id: Number(ghInstExtId) },
+        repository: { id: Number(ghRepoExtId) },
+        workflow_run: {
+          id: Number(ghRunExtId),
+          workflow_id: Number(ghWfExtId),
+          run_number: 7,
+          run_attempt: 2,
+          status: 'completed',
+          conclusion: 'failure',
+          head_branch: 'main',
+          head_sha: 'deadbeef',
+          event: 'push',
+          completed_at: new Date().toISOString(),
+        },
+      }),
+      'utf8'
+    );
+    await webhookService.processWebhook({
+      rawBody: wfRerunPayload,
+      signatureHeader: signWebhook(wfRerunPayload),
+      deliveryId: delivRerun,
+      event: 'workflow_run',
+    });
+    const pipeIncidentsAfterRerun = await prisma.incident.findMany({
+      where: { projectId: p1.id, source: 'PIPELINE_FAILURE' },
+      orderBy: { createdAt: 'asc' },
+    });
+    assert.strictEqual(pipeIncidentsAfterRerun.length, 2);
+    assert.strictEqual(pipeIncidentsAfterRerun[0].id, pipeIncidents[0].id);
+    assert.strictEqual(pipeIncidentsAfterRerun[0].status, 'OPEN');
+    assert.strictEqual(pipeIncidentsAfterRerun[1].status, 'OPEN');
+    console.log('PASS 3: Pipeline terminal FAILURE deduped; duplicate webhook ignored; failed rerun attempt=2 creates distinct incident');
 
     // 4. Notification APIs: isolation, pagination, unread count, self-action exclusion, mark-one & mark-all
     const ownerUnreadBefore = await api(baseUrl, 'GET', '/api/notifications/unread-count', ownerToken);

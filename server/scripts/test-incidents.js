@@ -249,6 +249,81 @@ async function run() {
     assert.strictEqual(inc2Resolved.status, 200);
     console.log('PASS 4: Direct OPEN->RESOLVED and project-isolated observability summary verified');
 
+    // 5. Additional Stage 3 gap coverage:
+    //    - VIEWER 403 on PATCH / acknowledge / resolve
+    //    - Concurrent acknowledge vs resolve preserves valid terminal RESOLVED state
+    //    - Empty project observability summary returns zeros
+    //    - 7-day observability window excludes 8-day-old deployments & executions
+    const inc3Res = await api(baseUrl, 'POST', `/api/projects/${p1.id}/incidents`, memberToken, {
+      title: 'Race & RBAC test incident',
+      severity: 'MEDIUM',
+    });
+    assert.strictEqual(inc3Res.status, 201);
+    const inc3Id = inc3Res.body.data.incident.id;
+
+    assert.strictEqual(
+      (await api(baseUrl, 'PATCH', `/api/projects/${p1.id}/incidents/${inc3Id}`, viewerToken, { title: 'Nope' })).status,
+      403
+    );
+    assert.strictEqual(
+      (await api(baseUrl, 'POST', `/api/projects/${p1.id}/incidents/${inc3Id}/acknowledge`, viewerToken)).status,
+      403
+    );
+    assert.strictEqual(
+      (await api(baseUrl, 'POST', `/api/projects/${p1.id}/incidents/${inc3Id}/resolve`, viewerToken)).status,
+      403
+    );
+
+    const [raceAck, raceResolve] = await Promise.all([
+      api(baseUrl, 'POST', `/api/projects/${p1.id}/incidents/${inc3Id}/acknowledge`, memberToken),
+      api(baseUrl, 'POST', `/api/projects/${p1.id}/incidents/${inc3Id}/resolve`, memberToken),
+    ]);
+    assert.strictEqual(raceResolve.status, 200);
+    assert.ok([200, 409].includes(raceAck.status));
+    const inc3Final = await api(baseUrl, 'GET', `/api/projects/${p1.id}/incidents/${inc3Id}`, viewerToken);
+    assert.strictEqual(inc3Final.status, 200);
+    assert.strictEqual(inc3Final.body.data.incident.status, 'RESOLVED');
+
+    // Empty project zero counts & 8-day-old record excluded from 7-day window
+    const emptyProject = await prisma.project.create({
+      data: {
+        userId: owner.id,
+        name: `${TAG}-EMPTY`,
+        members: { create: [{ userId: owner.id, role: 'OWNER' }, { userId: viewer.id, role: 'VIEWER' }] },
+      },
+    });
+    projectIds.push(emptyProject.id);
+
+    const emptySummaryRes = await api(baseUrl, 'GET', `/api/projects/${emptyProject.id}/observability/summary`, viewerToken);
+    assert.strictEqual(emptySummaryRes.status, 200);
+    const es = emptySummaryRes.body.data.summary;
+    assert.strictEqual(es.incidents.OPEN.total, 0);
+    assert.strictEqual(es.incidents.ACKNOWLEDGED.total, 0);
+    assert.strictEqual(es.environments.HEALTHY, 0);
+    assert.strictEqual(es.environments.UNHEALTHY, 0);
+    assert.strictEqual(es.environments.UNKNOWN, 0);
+    assert.strictEqual(es.recentDeployments.SUCCESS, 0);
+    assert.strictEqual(es.recentExecutions.FAILURE, 0);
+
+    const eightDaysAgo = new Date(Date.now() - 8 * 24 * 60 * 60 * 1000);
+    const oldPipe = await prisma.pipeline.create({
+      data: { projectId: emptyProject.id, name: 'Old CI', workflowPath: '.github/workflows/old.yml' },
+    });
+    await Promise.all([
+      prisma.deployment.create({
+        data: { projectId: emptyProject.id, environment: 'prod', status: 'FAILURE', createdAt: eightDaysAgo },
+      }),
+      prisma.pipelineExecution.create({
+        data: { pipelineId: oldPipe.id, status: 'FAILURE', conclusion: 'failure', createdAt: eightDaysAgo },
+      }),
+    ]);
+
+    const boundaryRes = await api(baseUrl, 'GET', `/api/projects/${emptyProject.id}/observability/summary`, viewerToken);
+    assert.strictEqual(boundaryRes.status, 200);
+    assert.strictEqual(boundaryRes.body.data.summary.recentDeployments.FAILURE, 0);
+    assert.strictEqual(boundaryRes.body.data.summary.recentExecutions.FAILURE, 0);
+    console.log('PASS 5: VIEWER mutation blocks, concurrent ack/resolve, empty summary, and 7-day boundary verified');
+
     console.log('\nALL DAY 12 STAGE 3 INCIDENT & OBSERVABILITY TESTS PASSED!');
   } finally {
     await new Promise((resolve) => server.close(resolve));
