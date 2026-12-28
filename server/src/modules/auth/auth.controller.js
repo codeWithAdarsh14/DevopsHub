@@ -5,20 +5,22 @@ const { sendSuccess } = require('../../utils/apiResponse');
 const REFRESH_COOKIE_NAME = 'refreshToken';
 
 function getRefreshCookieOptions() {
+  const isProd = env.nodeEnv === 'production';
   return {
     httpOnly: true,
-    secure: env.nodeEnv === 'production',
-    sameSite: 'lax',
+    secure: isProd,
+    sameSite: isProd ? 'none' : 'lax',
     path: '/api/auth',
     maxAge: env.refreshTokenExpiresDays * 24 * 60 * 60 * 1000,
   };
 }
 
 function getClearRefreshCookieOptions() {
+  const isProd = env.nodeEnv === 'production';
   return {
     httpOnly: true,
-    secure: env.nodeEnv === 'production',
-    sameSite: 'lax',
+    secure: isProd,
+    sameSite: isProd ? 'none' : 'lax',
     path: '/api/auth',
   };
 }

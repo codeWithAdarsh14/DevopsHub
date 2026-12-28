@@ -18,9 +18,9 @@ app.use((req, res, next) => {
   next();
 });
 
-// Trust proxy is intentionally disabled by default so clients cannot spoof X-Forwarded-For.
-// Enable explicitly in production only when behind a known, trusted reverse proxy.
-app.set('trust proxy', false);
+// Trust proxy is disabled in development so clients cannot spoof X-Forwarded-For.
+// Enable for a single trusted reverse proxy in production (e.g. Voroa).
+app.set('trust proxy', env.nodeEnv === 'production' ? 1 : false);
 
 app.use(
   cors({
