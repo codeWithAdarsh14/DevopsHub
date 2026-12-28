@@ -114,6 +114,63 @@ function me(req, res) {
   });
 }
 
+async function updateMe(req, res, next) {
+  try {
+    const user = await authService.updateProfile(req.user.id, req.body);
+    return sendSuccess(res, {
+      message: 'Profile updated successfully',
+      data: { user },
+    });
+  } catch (error) {
+    return next(error);
+  }
+}
+
+async function changePassword(req, res, next) {
+  try {
+    const rawRefreshToken = req.cookies?.[REFRESH_COOKIE_NAME];
+    await authService.changePassword(req.user.id, req.body, rawRefreshToken);
+    return sendSuccess(res, {
+      message: 'Password updated successfully. Other active sessions have been revoked.',
+      data: null,
+    });
+  } catch (error) {
+    return next(error);
+  }
+}
+
+async function listSessions(req, res, next) {
+  try {
+    const rawRefreshToken = req.cookies?.[REFRESH_COOKIE_NAME];
+    const sessions = await authService.listActiveSessions(
+      req.user.id,
+      rawRefreshToken
+    );
+    return sendSuccess(res, {
+      message: 'Active sessions retrieved successfully',
+      data: { sessions },
+    });
+  } catch (error) {
+    return next(error);
+  }
+}
+
+async function revokeOtherSessions(req, res, next) {
+  try {
+    const rawRefreshToken = req.cookies?.[REFRESH_COOKIE_NAME];
+    const result = await authService.revokeOtherSessions(
+      req.user.id,
+      rawRefreshToken
+    );
+    return sendSuccess(res, {
+      message: 'Other active sessions revoked successfully',
+      data: result,
+    });
+  } catch (error) {
+    return next(error);
+  }
+}
+
 module.exports = {
   REFRESH_COOKIE_NAME,
   register,
@@ -121,4 +178,8 @@ module.exports = {
   refresh,
   logout,
   me,
+  updateMe,
+  changePassword,
+  listSessions,
+  revokeOtherSessions,
 };

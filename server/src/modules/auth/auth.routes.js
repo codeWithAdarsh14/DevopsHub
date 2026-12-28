@@ -10,6 +10,8 @@ const {
 const {
   validateRegisterBody,
   validateLoginBody,
+  validateUpdateProfileBody,
+  validateChangePasswordBody,
 } = require('./auth.validation');
 const authController = require('./auth.controller');
 
@@ -39,5 +41,28 @@ router.post(
 router.post('/logout', csrfOriginCheck, authController.logout);
 
 router.get('/me', authMiddleware, authController.me);
+
+router.patch(
+  '/me',
+  authMiddleware,
+  validateRequest({ body: validateUpdateProfileBody }),
+  authController.updateMe
+);
+
+router.post(
+  '/change-password',
+  authMiddleware,
+  validateRequest({ body: validateChangePasswordBody }),
+  authController.changePassword
+);
+
+router.get('/sessions', authMiddleware, authController.listSessions);
+
+router.post(
+  '/sessions/revoke-others',
+  authMiddleware,
+  csrfOriginCheck,
+  authController.revokeOtherSessions
+);
 
 module.exports = router;

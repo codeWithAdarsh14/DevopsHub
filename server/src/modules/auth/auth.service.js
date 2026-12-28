@@ -190,9 +190,128 @@ async function logout(rawRefreshToken) {
   });
 }
 
+async function updateProfile(userId, data) {
+  const updateData = {};
+  if (data.name !== undefined) {
+    updateData.name = data.name;
+  }
+  if (data.avatarUrl !== undefined) {
+    updateData.avatarUrl = data.avatarUrl;
+  }
+
+  return prisma.user.update({
+    where: { id: userId },
+    data: updateData,
+    select: SAFE_USER_SELECT,
+  });
+}
+
+async function changePassword(
+  userId,
+  { currentPassword, newPassword },
+  currentRawRefreshToken
+) {
+  env.validateAuthConfig();
+
+  const user = await prisma.user.findUnique({
+    where: { id: userId },
+    select: {
+      id: true,
+      passwordHash: true,
+    },
+  });
+
+  if (!user || !user.passwordHash) {
+    throw new AppError(
+      'Password authentication is not configured for this account.',
+      400
+    );
+  }
+
+  const isMatch = await bcrypt.compare(currentPassword, user.passwordHash);
+  if (!isMatch) {
+    throw new AppError('Current password is incorrect.', 401);
+  }
+
+  const nextHash = await bcrypt.hash(newPassword, env.bcryptSaltRounds);
+  const currentTokenHash =
+    currentRawRefreshToken && typeof currentRawRefreshToken === 'string'
+      ? hashToken(currentRawRefreshToken)
+      : null;
+
+  await prisma.$transaction(async (tx) => {
+    await tx.user.update({
+      where: { id: userId },
+      data: { passwordHash: nextHash },
+    });
+
+    await tx.refreshToken.updateMany({
+      where: {
+        userId,
+        revokedAt: null,
+        ...(currentTokenHash ? { tokenHash: { not: currentTokenHash } } : {}),
+      },
+      data: { revokedAt: new Date() },
+    });
+  });
+}
+
+async function listActiveSessions(userId, currentRawRefreshToken) {
+  const currentTokenHash =
+    currentRawRefreshToken && typeof currentRawRefreshToken === 'string'
+      ? hashToken(currentRawRefreshToken)
+      : null;
+
+  const rows = await prisma.refreshToken.findMany({
+    where: {
+      userId,
+      revokedAt: null,
+      expiresAt: { gt: new Date() },
+    },
+    select: {
+      id: true,
+      tokenHash: true,
+      createdAt: true,
+      expiresAt: true,
+    },
+    orderBy: { createdAt: 'desc' },
+    take: 50,
+  });
+
+  return rows.map((row) => ({
+    id: row.id,
+    createdAt: row.createdAt,
+    expiresAt: row.expiresAt,
+    isCurrent: currentTokenHash !== null && row.tokenHash === currentTokenHash,
+  }));
+}
+
+async function revokeOtherSessions(userId, currentRawRefreshToken) {
+  const currentTokenHash =
+    currentRawRefreshToken && typeof currentRawRefreshToken === 'string'
+      ? hashToken(currentRawRefreshToken)
+      : null;
+
+  const result = await prisma.refreshToken.updateMany({
+    where: {
+      userId,
+      revokedAt: null,
+      expiresAt: { gt: new Date() },
+      ...(currentTokenHash ? { tokenHash: { not: currentTokenHash } } : {}),
+    },
+    data: { revokedAt: new Date() },
+  });
+
+  return { revokedCount: result.count };
+}
+
 module.exports = {
   register,
   login,
   refreshSession,
   logout,
+  updateProfile,
+  changePassword,
+  listActiveSessions,
+  revokeOtherSessions,
 };

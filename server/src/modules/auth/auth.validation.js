@@ -96,8 +96,103 @@ function validateLoginBody(body) {
   };
 }
 
+function validateUpdateProfileBody(body) {
+  const errors = [];
+
+  if (!body || typeof body !== 'object') {
+    return ['Request body is required.'];
+  }
+
+  const value = {};
+
+  if (body.name !== undefined) {
+    const name = typeof body.name === 'string' ? body.name.trim() : '';
+    if (!name) {
+      errors.push('Name cannot be empty.');
+    } else if (name.length > 100) {
+      errors.push('Name must not exceed 100 characters.');
+    } else {
+      value.name = name;
+    }
+  }
+
+  if (body.avatarUrl !== undefined) {
+    if (body.avatarUrl === null || body.avatarUrl === '') {
+      value.avatarUrl = null;
+    } else if (typeof body.avatarUrl !== 'string') {
+      errors.push('avatarUrl must be a valid http or https URL.');
+    } else {
+      const trimmed = body.avatarUrl.trim();
+      if (trimmed.length > 500) {
+        errors.push('avatarUrl must not exceed 500 characters.');
+      } else {
+        try {
+          const parsed = new URL(trimmed);
+          if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+            errors.push('avatarUrl must use http or https protocol.');
+          } else {
+            value.avatarUrl = trimmed;
+          }
+        } catch {
+          errors.push('avatarUrl must be a valid URL.');
+        }
+      }
+    }
+  }
+
+  if (Object.keys(value).length === 0 && errors.length === 0) {
+    errors.push('At least one updatable field (name, avatarUrl) is required.');
+  }
+
+  if (errors.length > 0) {
+    return { errors };
+  }
+
+  return { errors: null, value };
+}
+
+function validateChangePasswordBody(body) {
+  const errors = [];
+
+  if (!body || typeof body !== 'object') {
+    return ['Request body is required.'];
+  }
+
+  if (
+    typeof body.currentPassword !== 'string' ||
+    body.currentPassword.length === 0
+  ) {
+    errors.push('Current password is required.');
+  }
+
+  const newPasswordErrors = validatePasswordStrength(body.newPassword);
+  errors.push(...newPasswordErrors);
+
+  if (
+    body.currentPassword &&
+    body.newPassword &&
+    body.currentPassword === body.newPassword
+  ) {
+    errors.push('New password must be different from your current password.');
+  }
+
+  if (errors.length > 0) {
+    return { errors };
+  }
+
+  return {
+    errors: null,
+    value: {
+      currentPassword: body.currentPassword,
+      newPassword: body.newPassword,
+    },
+  };
+}
+
 module.exports = {
   normalizeEmail,
   validateRegisterBody,
   validateLoginBody,
+  validateUpdateProfileBody,
+  validateChangePasswordBody,
 };
