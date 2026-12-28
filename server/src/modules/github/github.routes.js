@@ -24,6 +24,12 @@ router.get(
   githubController.listInstallations
 );
 
+router.post(
+  '/installations/sync',
+  authMiddleware,
+  githubController.syncInstallations
+);
+
 router.get(
   '/installations/:installationId/repositories',
   authMiddleware,

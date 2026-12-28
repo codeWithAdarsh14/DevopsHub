@@ -13,6 +13,7 @@ const GITHUB_API_BASE_URL = 'https://api.github.com';
 const GITHUB_API_VERSION = '2022-11-28';
 const INSTALL_STATE_TTL_MS = 10 * 60 * 1000; // 10 minutes
 const VALID_REPOSITORY_SELECTIONS = new Set(['all', 'selected']);
+const TX_OPTIONS = { maxWait: 10000, timeout: 15000 };
 
 const SAFE_INSTALLATION_SELECT = {
   id: true,
@@ -44,7 +45,11 @@ function hashesEqualConstantTime(hexA, hexB) {
 }
 
 async function createInstallationUrl(userId) {
-  env.validateGitHubConfig();
+  try {
+    env.validateGitHubConfig();
+  } catch (error) {
+    throw new AppError(error.message, 503);
+  }
 
   const rawState = generateInstallState();
   const stateHash = hashToken(rawState);
@@ -115,7 +120,7 @@ async function consumeInstallState(rawState) {
     }
 
     return record.userId;
-  });
+  }, TX_OPTIONS);
 }
 
 async function fetchGitHubInstallationMetadata(
@@ -274,7 +279,7 @@ async function handleInstallationCallback(
       }
       throw error;
     }
-  });
+  }, TX_OPTIONS);
 
   if (metadata.suspendedAt !== null) {
     invalidateInstallationToken(installationId);
@@ -292,6 +297,230 @@ async function listInstallationsForUser(userId) {
     select: SAFE_INSTALLATION_SELECT,
     orderBy: { createdAt: 'desc' },
   });
+}
+
+async function fetchAllGitHubAppInstallations({ fetchImpl = globalThis.fetch } = {}) {
+  const appJwt = generateAppJwt();
+  const perPage = 100;
+  let page = 1;
+  const results = [];
+
+  while (page <= 10) {
+    const url = `${GITHUB_API_BASE_URL}/app/installations?per_page=${perPage}&page=${page}`;
+    let response;
+    try {
+      response = await fetchImpl(url, {
+        method: 'GET',
+        headers: {
+          Accept: 'application/vnd.github+json',
+          Authorization: `Bearer ${appJwt}`,
+          'X-GitHub-Api-Version': GITHUB_API_VERSION,
+          'User-Agent': 'DevOpsHub-App',
+        },
+      });
+    } catch {
+      throw new AppError('Failed to reach GitHub API.', 502);
+    }
+
+    if (!response.ok) {
+      if (response.status === 401 || response.status === 403) {
+        throw new AppError('GitHub App authentication failed.', 502);
+      }
+      if (response.status === 429) {
+        throw new AppError('GitHub API rate limit exceeded.', 429);
+      }
+      throw new AppError(
+        `GitHub API request failed with status ${response.status}.`,
+        502
+      );
+    }
+
+    let data;
+    try {
+      data = await response.json();
+    } catch {
+      throw new AppError('Invalid response received from GitHub API.', 502);
+    }
+
+    if (!Array.isArray(data)) {
+      throw new AppError(
+        'GitHub API returned an invalid installations payload.',
+        502
+      );
+    }
+
+    results.push(...data);
+    if (data.length < perPage) {
+      break;
+    }
+    page += 1;
+  }
+
+  return results;
+}
+
+function parseInstallationMetadata(data) {
+  let externalId = null;
+  if (data?.id !== undefined && data?.id !== null) {
+    try {
+      const parsed = BigInt(String(data.id));
+      if (parsed > 0n) {
+        externalId = parsed;
+      }
+    } catch {
+      externalId = null;
+    }
+  }
+
+  const accountLogin =
+    typeof data?.account?.login === 'string' ? data.account.login.trim() : '';
+  const accountType =
+    typeof data?.account?.type === 'string' ? data.account.type.trim() : '';
+
+  if (!externalId || !accountLogin || !accountType) {
+    return null;
+  }
+
+  let accountId = null;
+  if (data?.account?.id !== undefined && data?.account?.id !== null) {
+    try {
+      const parsed = BigInt(String(data.account.id));
+      if (parsed > 0n) {
+        accountId = parsed;
+      }
+    } catch {
+      accountId = null;
+    }
+  }
+
+  const repositorySelection = VALID_REPOSITORY_SELECTIONS.has(
+    data?.repository_selection
+  )
+    ? data.repository_selection
+    : null;
+
+  let suspendedAt = null;
+  if (data?.suspended_at) {
+    const parsedMs = Date.parse(data.suspended_at);
+    if (Number.isFinite(parsedMs)) {
+      suspendedAt = new Date(parsedMs);
+    }
+  }
+
+  return {
+    externalId,
+    accountId,
+    accountLogin,
+    accountType,
+    repositorySelection,
+    suspendedAt,
+  };
+}
+
+async function syncInstallationsForUser(userId, { fetchImpl = globalThis.fetch } = {}) {
+  try {
+    env.validateGitHubConfig();
+  } catch (error) {
+    throw new AppError(error.message, 503);
+  }
+
+  const user = await prisma.user.findUnique({
+    where: { id: userId },
+    select: { id: true, role: true, githubUserId: true },
+  });
+
+  if (!user) {
+    throw new AppError('User not found.', 404);
+  }
+
+  const rawInstallations = await fetchAllGitHubAppInstallations({ fetchImpl });
+  let syncedCount = 0;
+  let skippedCount = 0;
+
+  for (const raw of rawInstallations) {
+    const metadata = parseInstallationMetadata(raw);
+    if (!metadata) {
+      skippedCount += 1;
+      continue;
+    }
+
+    const result = await prisma.$transaction(async (tx) => {
+      const existing = await tx.gitHubInstallation.findUnique({
+        where: { installationId: metadata.externalId },
+        select: { id: true, userId: true, removedAt: true },
+      });
+
+      if (existing && existing.userId !== userId) {
+        return { status: 'skipped' };
+      }
+
+      if (existing) {
+        // Do not silently reactivate locally disconnected installations during sync.
+        if (existing.removedAt !== null) {
+          return { status: 'skipped' };
+        }
+        await tx.gitHubInstallation.update({
+          where: { id: existing.id },
+          data: {
+            accountId: metadata.accountId,
+            accountLogin: metadata.accountLogin,
+            accountType: metadata.accountType,
+            repositorySelection: metadata.repositorySelection,
+            suspendedAt: metadata.suspendedAt,
+          },
+        });
+        return { status: 'updated', suspended: metadata.suspendedAt !== null };
+      }
+
+      // Claim unclaimed installations ONLY when the user's verified GitHub
+      // identity matches the installation account ID. Platform roles (including
+      // SUPER_ADMIN) cannot claim arbitrary unclaimed installations via sync.
+      const matchesGitHubUser =
+        user.githubUserId !== null &&
+        metadata.accountId !== null &&
+        user.githubUserId === metadata.accountId;
+
+      if (!matchesGitHubUser) {
+        return { status: 'skipped' };
+      }
+
+      try {
+        await tx.gitHubInstallation.create({
+          data: {
+            userId,
+            installationId: metadata.externalId,
+            accountId: metadata.accountId,
+            accountLogin: metadata.accountLogin,
+            accountType: metadata.accountType,
+            repositorySelection: metadata.repositorySelection,
+            suspendedAt: metadata.suspendedAt,
+          },
+        });
+        return { status: 'created', suspended: metadata.suspendedAt !== null };
+      } catch (error) {
+        if (error?.code === 'P2002') {
+          return { status: 'skipped' };
+        }
+        throw error;
+      }
+    });
+
+    if (result.status === 'created' || result.status === 'updated') {
+      syncedCount += 1;
+      if (result.suspended) {
+        invalidateInstallationToken(String(metadata.externalId));
+      }
+    } else {
+      skippedCount += 1;
+    }
+  }
+
+  const installations = await listInstallationsForUser(userId);
+  return {
+    installations,
+    syncedCount,
+    skippedCount,
+  };
 }
 
 async function disconnectInstallation(userId, installationId) {
@@ -618,6 +847,8 @@ module.exports = {
   fetchGitHubInstallationMetadata,
   handleInstallationCallback,
   listInstallationsForUser,
+  fetchAllGitHubAppInstallations,
+  syncInstallationsForUser,
   disconnectInstallation,
   getActiveOwnedInstallation,
   listInstallationRepositories,

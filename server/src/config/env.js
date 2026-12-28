@@ -96,23 +96,19 @@ const env = {
     }
   },
   validateGitHubConfig() {
-    if (!this.githubAppId) {
+    const missing = [];
+    if (!this.githubAppId) missing.push('GITHUB_APP_ID');
+    if (!this.githubAppSlug) missing.push('GITHUB_APP_SLUG');
+    if (!this.githubAppPrivateKey) missing.push('GITHUB_APP_PRIVATE_KEY');
+    if (!this.githubWebhookSecret) missing.push('GITHUB_WEBHOOK_SECRET');
+
+    if (missing.length > 0) {
       throw new Error(
-        'GITHUB_APP_ID environment variable is required for GitHub App integration.'
+        `Missing required GitHub App environment variable(s): ${missing.join(', ')}.`
       );
     }
     if (!POSITIVE_INT_REGEX.test(this.githubAppId) || BigInt(this.githubAppId) <= 0n) {
       throw new Error('GITHUB_APP_ID must be a positive integer.');
-    }
-    if (!this.githubAppSlug) {
-      throw new Error(
-        'GITHUB_APP_SLUG environment variable is required for GitHub App integration.'
-      );
-    }
-    if (!this.githubAppPrivateKey) {
-      throw new Error(
-        'GITHUB_APP_PRIVATE_KEY environment variable is required for GitHub App integration.'
-      );
     }
     try {
       const keyObject = crypto.createPrivateKey(this.githubAppPrivateKey);
@@ -122,11 +118,6 @@ const env = {
     } catch {
       throw new Error(
         'GITHUB_APP_PRIVATE_KEY must be a valid PEM-encoded RSA private key.'
-      );
-    }
-    if (!this.githubWebhookSecret) {
-      throw new Error(
-        'GITHUB_WEBHOOK_SECRET environment variable is required for GitHub App integration.'
       );
     }
   },

@@ -44,6 +44,18 @@ async function listInstallations(req, res, next) {
   }
 }
 
+async function syncInstallations(req, res, next) {
+  try {
+    const result = await githubService.syncInstallationsForUser(req.user.id);
+    return sendSuccess(res, {
+      message: 'GitHub installations synced successfully',
+      data: result,
+    });
+  } catch (error) {
+    return next(error);
+  }
+}
+
 async function disconnectInstallation(req, res, next) {
   try {
     const installation = await githubService.disconnectInstallation(
@@ -81,6 +93,7 @@ module.exports = {
   getInstallUrl,
   handleInstallCallback,
   listInstallations,
+  syncInstallations,
   disconnectInstallation,
   listInstallationRepositories,
 };
