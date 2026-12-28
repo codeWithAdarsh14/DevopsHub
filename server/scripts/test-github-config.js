@@ -285,6 +285,51 @@ async function run() {
     assert.ok(!allLogs.includes(fakeWebhookSecret));
     origLog('PASS 12: No tokens, keys, or secrets leaked to logs');
 
+    // 13. All supported private-key formats parse & sign valid RS256 JWTs
+    const escapedCrlfKey = privateKey.replace(/\n/g, '\\r\\n');
+    const wrappedEscapedKey = `"${escapedPrivateKey}"`;
+    const base64Key = `base64:${Buffer.from(privateKey, 'utf8').toString('base64')}`;
+    const base64WithWhitespace = `BASE64: ${Buffer.from(privateKey, 'utf8').toString('base64').replace(/(.{40})/g, '$1\n')}`;
+
+    for (const [label, candidate] of [
+      ['multiline PEM', privateKey],
+      ['escaped \\n PEM', escapedPrivateKey],
+      ['escaped \\r\\n PEM', escapedCrlfKey],
+      ['quoted escaped \\n PEM', wrappedEscapedKey],
+      ['base64: PEM', base64Key],
+      ['BASE64: with whitespace', base64WithWhitespace],
+    ]) {
+      env.githubAppPrivateKey = env.normalizePrivateKey(candidate);
+      assert.doesNotThrow(() => env.validateGitHubConfig(), `Expected ${label} to validate`);
+      const signed = generateAppJwt();
+      const verified = jwt.verify(signed, publicKey, {
+        algorithms: [GITHUB_APP_JWT_ALGORITHM],
+      });
+      assert.strictEqual(verified.iss, '123456', `Expected valid iss for ${label}`);
+    }
+
+    // Invalid base64 value returns empty string and triggers safe error without leaking value
+    const badBase64 = 'base64:NOT_VALID_BASE64!!!';
+    env.githubAppPrivateKey = env.normalizePrivateKey(badBase64);
+    assert.strictEqual(env.githubAppPrivateKey, '');
+    assert.throws(
+      () => env.validateGitHubConfig(),
+      (err) =>
+        /GITHUB_APP_PRIVATE_KEY/.test(err.message) &&
+        !err.message.includes('NOT_VALID_BASE64')
+    );
+
+    // Valid base64 wrapping non-RSA key is still rejected safely
+    const base64Ec = `base64:${Buffer.from(ecPrivateKey, 'utf8').toString('base64')}`;
+    env.githubAppPrivateKey = env.normalizePrivateKey(base64Ec);
+    assert.throws(
+      () => env.validateGitHubConfig(),
+      (err) =>
+        /PEM-encoded RSA private key/i.test(err.message) &&
+        !err.message.includes(base64Ec.slice(0, 24))
+    );
+    origLog('PASS 13: Multiline, escaped \\n/\\r\\n, quoted, and base64: private-key formats validated & invalid inputs rejected safely');
+
     origLog('\nALL DAY 7 STAGE 1 GITHUB TESTS PASSED!');
   } finally {
     console.log = origLog;

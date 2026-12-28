@@ -9,11 +9,45 @@ dotenv.config({
 const MIN_JWT_SECRET_LENGTH = 32;
 const POSITIVE_INT_REGEX = /^\d+$/;
 
+const BASE64_PREFIX_REGEX = /^base64:/i;
+const VALID_BASE64_REGEX = /^[A-Za-z0-9+/]+={0,2}$/;
+
+function stripWrappingQuotes(value) {
+  if (
+    value.length >= 2 &&
+    ((value.startsWith('"') && value.endsWith('"')) ||
+      (value.startsWith("'") && value.endsWith("'")))
+  ) {
+    return value.slice(1, -1).trim();
+  }
+  return value;
+}
+
 function normalizePrivateKey(rawKey) {
   if (!rawKey || typeof rawKey !== 'string') {
     return '';
   }
-  return rawKey.trim().replace(/\\n/g, '\n');
+
+  let normalized = stripWrappingQuotes(rawKey.trim());
+  if (!normalized) {
+    return '';
+  }
+
+  if (BASE64_PREFIX_REGEX.test(normalized)) {
+    const encoded = normalized.replace(BASE64_PREFIX_REGEX, '').replace(/\s+/g, '');
+    if (!encoded || encoded.length % 4 !== 0 || !VALID_BASE64_REGEX.test(encoded)) {
+      return '';
+    }
+    normalized = Buffer.from(encoded, 'base64').toString('utf8').trim();
+  }
+
+  return normalized
+    .replace(/\\r\\n/g, '\n')
+    .replace(/\\n/g, '\n')
+    .replace(/\\r/g, '\n')
+    .replace(/\r\n/g, '\n')
+    .replace(/\r/g, '\n')
+    .trim();
 }
 
 function parseBooleanEnv(rawValue, defaultValue = false) {
@@ -117,7 +151,7 @@ const env = {
       }
     } catch {
       throw new Error(
-        'GITHUB_APP_PRIVATE_KEY must be a valid PEM-encoded RSA private key.'
+        'GITHUB_APP_PRIVATE_KEY must be a valid PEM-encoded RSA private key (supports multiline PEM, escaped \\n/\\r\\n, or base64:<encoded>).'
       );
     }
   },
