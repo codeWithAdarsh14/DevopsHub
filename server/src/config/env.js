@@ -50,6 +50,64 @@ function normalizePrivateKey(rawKey) {
     .trim();
 }
 
+function diagnoseGitHubPrivateKey(rawKey = process.env.GITHUB_APP_PRIVATE_KEY) {
+  const exists = typeof rawKey === 'string' && rawKey.length > 0;
+  const trimmed = exists ? rawKey.trim() : '';
+  const hasWrappingQuotes =
+    trimmed.length >= 2 &&
+    ((trimmed.startsWith('"') && trimmed.endsWith('"')) ||
+      (trimmed.startsWith("'") && trimmed.endsWith("'")));
+  const unwrapped = stripWrappingQuotes(trimmed);
+  const hasBase64Prefix = BASE64_PREFIX_REGEX.test(unwrapped);
+  const hasEscapedNewlines = /\\r\\n|\\n|\\r/.test(unwrapped);
+  const hasActualNewlines = /\r|\n/.test(unwrapped);
+
+  let base64DecodedOk = null;
+  if (hasBase64Prefix) {
+    const encoded = unwrapped.replace(BASE64_PREFIX_REGEX, '').replace(/\s+/g, '');
+    base64DecodedOk = Boolean(
+      encoded && encoded.length % 4 === 0 && VALID_BASE64_REGEX.test(encoded)
+    );
+  }
+
+  const normalized = normalizePrivateKey(rawKey);
+  const hasPemHeader = /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----/.test(normalized);
+  const hasPemFooter = /-----END [A-Z0-9 ]*PRIVATE KEY-----/.test(normalized);
+
+  let cryptoValid = false;
+  let keyType = null;
+  let asymmetricKeyType = null;
+  let errorName = null;
+
+  if (normalized) {
+    try {
+      const keyObject = crypto.createPrivateKey(normalized);
+      keyType = keyObject.type || null;
+      asymmetricKeyType = keyObject.asymmetricKeyType || null;
+      cryptoValid = keyType === 'private' && asymmetricKeyType === 'rsa';
+    } catch (error) {
+      errorName = error?.code || error?.name || 'Error';
+    }
+  }
+
+  return {
+    exists,
+    rawLength: exists ? rawKey.length : 0,
+    hasWrappingQuotes,
+    hasBase64Prefix,
+    hasEscapedNewlines,
+    hasActualNewlines,
+    base64DecodedOk,
+    normalizedLength: normalized.length,
+    hasPemHeader,
+    hasPemFooter,
+    cryptoValid,
+    keyType,
+    asymmetricKeyType,
+    errorName,
+  };
+}
+
 function parseBooleanEnv(rawValue, defaultValue = false) {
   if (rawValue === undefined || rawValue === null || String(rawValue).trim() === '') {
     return defaultValue;
@@ -98,6 +156,10 @@ const env = {
   githubAppSlug: (process.env.GITHUB_APP_SLUG || '').trim(),
   githubAppPrivateKey: normalizePrivateKey(process.env.GITHUB_APP_PRIVATE_KEY),
   githubWebhookSecret: (process.env.GITHUB_WEBHOOK_SECRET || '').trim(),
+  debugGitHubKeyDiagnostics: parseBooleanEnv(
+    process.env.DEBUG_GITHUB_KEY_DIAGNOSTICS,
+    false
+  ),
   redisUrl: (process.env.REDIS_URL || '').trim(),
   enableWebhookQueue: parseBooleanEnv(process.env.ENABLE_WEBHOOK_QUEUE, false),
   validateDatabaseUrl() {
@@ -137,6 +199,12 @@ const env = {
     if (!this.githubWebhookSecret) missing.push('GITHUB_WEBHOOK_SECRET');
 
     if (missing.length > 0) {
+      if (this.debugGitHubKeyDiagnostics && missing.includes('GITHUB_APP_PRIVATE_KEY')) {
+        console.info(
+          '[GitHubKeyDiag]',
+          JSON.stringify(diagnoseGitHubPrivateKey(process.env.GITHUB_APP_PRIVATE_KEY))
+        );
+      }
       throw new Error(
         `Missing required GitHub App environment variable(s): ${missing.join(', ')}.`
       );
@@ -150,6 +218,12 @@ const env = {
         throw new Error('Unsupported key type.');
       }
     } catch {
+      if (this.debugGitHubKeyDiagnostics) {
+        console.info(
+          '[GitHubKeyDiag]',
+          JSON.stringify(diagnoseGitHubPrivateKey(process.env.GITHUB_APP_PRIVATE_KEY))
+        );
+      }
       throw new Error(
         'GITHUB_APP_PRIVATE_KEY must be a valid PEM-encoded RSA private key (supports multiline PEM, escaped \\n/\\r\\n, or base64:<encoded>).'
       );
@@ -177,3 +251,4 @@ const env = {
 module.exports = env;
 module.exports.normalizeOrigin = normalizeOrigin;
 module.exports.normalizePrivateKey = normalizePrivateKey;
+module.exports.diagnoseGitHubPrivateKey = diagnoseGitHubPrivateKey;

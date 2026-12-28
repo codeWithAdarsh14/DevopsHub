@@ -330,6 +330,32 @@ async function run() {
     );
     origLog('PASS 13: Multiline, escaped \\n/\\r\\n, quoted, and base64: private-key formats validated & invalid inputs rejected safely');
 
+    // 14. Safe diagnostic helper reports metadata for missing, malformed, and valid Base64 without leaking secrets
+    const diagMissing = env.diagnoseGitHubPrivateKey('');
+    assert.strictEqual(diagMissing.exists, false);
+    assert.strictEqual(diagMissing.base64DecodedOk, null);
+    assert.strictEqual(diagMissing.cryptoValid, false);
+
+    const diagBadB64 = env.diagnoseGitHubPrivateKey('base64:NOT_VALID_SECRET_B64!!!');
+    assert.strictEqual(diagBadB64.exists, true);
+    assert.strictEqual(diagBadB64.hasBase64Prefix, true);
+    assert.strictEqual(diagBadB64.base64DecodedOk, false);
+    assert.strictEqual(diagBadB64.cryptoValid, false);
+    assert.ok(!JSON.stringify(diagBadB64).includes('NOT_VALID_SECRET_B64'));
+
+    const diagValidB64 = env.diagnoseGitHubPrivateKey(base64Key);
+    assert.strictEqual(diagValidB64.exists, true);
+    assert.strictEqual(diagValidB64.hasBase64Prefix, true);
+    assert.strictEqual(diagValidB64.base64DecodedOk, true);
+    assert.strictEqual(diagValidB64.hasPemHeader, true);
+    assert.strictEqual(diagValidB64.hasPemFooter, true);
+    assert.strictEqual(diagValidB64.cryptoValid, true);
+    assert.strictEqual(diagValidB64.keyType, 'private');
+    assert.strictEqual(diagValidB64.asymmetricKeyType, 'rsa');
+    assert.ok(!JSON.stringify(diagValidB64).includes(base64Key.slice(10, 30)));
+    assert.ok(!JSON.stringify(diagValidB64).includes(privateKey.slice(10, 30)));
+    origLog('PASS 14: diagnoseGitHubPrivateKey reports safe metadata without leaking secrets');
+
     origLog('\nALL DAY 7 STAGE 1 GITHUB TESTS PASSED!');
   } finally {
     console.log = origLog;
